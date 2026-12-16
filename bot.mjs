@@ -792,26 +792,79 @@ async function handleUpdate(upd) {
   }
 }
 
-async function main() {
-  // Optional HTTP healthcheck server for cloud platforms (Render / Koyeb / Railway)
-  if (process.env.PORT) {
-    const port = Number(process.env.PORT);
-    http.createServer((req, res) => {
-      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('OK - YouTube Telegram Bot is running 24/7');
-    }).listen(port, '0.0.0.0', () => {
-      console.log(`🌐 Healthcheck server listening on port ${port}`);
-    });
-  }
+const WEBHOOK_SECRET = crypto.createHash('sha256').update(`wh:${BOT_TOKEN}`).digest('hex').slice(0, 32);
+const PUBLIC_URL = (process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || '').replace(/\/+$/, '');
 
+async function main() {
   const me = await tgCall('getMe');
   console.log('==============================================');
   console.log(`✅ Бот запущен: @${me.username} (${me.first_name})`);
   console.log(`   yt-dlp : ${YTDLP}`);
   console.log(`   ffmpeg : ${FFMPEG}`);
+  console.log(`   Режим  : ${PUBLIC_URL ? 'CLOUD WEBHOOK + KEEP-ALIVE 24/7' : 'LOCAL POLLING'}`);
   console.log(`   Хранить файлы на диске: ${KEEP_FILES ? 'ДА (downloads/)' : 'НЕТ (автоочистка)'}`);
   console.log('==============================================');
 
+  // CLOUD MODE: HTTP server + Telegram Webhook (auto-wakes on any message!) + 10-min keep-alive ping
+  if (PUBLIC_URL || process.env.PORT) {
+    const port = Number(process.env.PORT || 10000);
+    const server = http.createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/tg-webhook') {
+        const hdr = req.headers['x-telegram-bot-api-secret-token'];
+        if (hdr !== WEBHOOK_SECRET) {
+          res.writeHead(403);
+          res.end('Forbidden');
+          return;
+        }
+        let body = '';
+        req.on('data', (chunk) => { body += chunk; });
+        req.on('end', () => {
+          // Immediately ACK 200 OK to Telegram so long video downloads never time out!
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('OK');
+          try {
+            const upd = JSON.parse(body);
+            handleUpdate(upd).catch((e) => console.error('[Update error]', e.message));
+          } catch (e) {
+            console.error('[Webhook JSON error]', e.message);
+          }
+        });
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('OK - YouTube Telegram Bot is running 24/7');
+    });
+
+    await new Promise((resolve) => server.listen(port, '0.0.0.0', resolve));
+    console.log(`🌐 HTTP/Webhook server listening on port ${port}`);
+
+    if (PUBLIC_URL) {
+      const webhookUrl = `${PUBLIC_URL}/tg-webhook`;
+      await tgCall('setWebhook', {
+        url: webhookUrl,
+        secret_token: WEBHOOK_SECRET,
+        allowed_updates: ['message', 'callback_query', 'pre_checkout_query'],
+      });
+      console.log(`🔗 Telegram Webhook активен: ${webhookUrl}`);
+
+      // Keep-alive self-ping every 10 minutes to prevent 15-min cold sleep
+      const pingUrl = `${PUBLIC_URL}/health`;
+      setInterval(async () => {
+        try {
+          const r = await fetch(pingUrl);
+          console.log(`[Keep-Alive] ${new Date().toISOString().slice(11, 19)} -> HTTP ${r.status}`);
+        } catch (e) {
+          console.error('[Keep-Alive error]', e.message);
+        }
+      }, 10 * 60 * 1000);
+      console.log(`💓 Авто-пинг запущен (каждые 10 мин -> ${pingUrl})`);
+      return;
+    }
+  }
+
+  // LOCAL MODE: delete webhook & run long polling
+  await tgCall('deleteWebhook', { drop_pending_updates: false });
   let offset = 0;
   while (true) {
     try {
