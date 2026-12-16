@@ -1,0 +1,8 @@
+.env
+downloads/
+stats.json
+start-bot.bat
+make-avatar.mjs
+README.md
+DEPLOY_24_7.md
+.git

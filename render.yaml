@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: yt-tg-bot
+    runtime: docker
+    plan: free
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_CODE
+        sync: false
+      - key: KEEP_FILES
+        value: "false"

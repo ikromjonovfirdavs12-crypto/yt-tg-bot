@@ -1,0 +1,837 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
+const DOWNLOADS_DIR = path.join(DATA_DIR, 'downloads');
+const AVATAR_PATH = path.join(__dirname, 'bot_avatar.png');
+const STATS_PATH = path.join(DATA_DIR, 'stats.json');
+fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
+
+// =========================================================================
+// 1. LOAD .env CONFIG
+// =========================================================================
+function loadEnv(envPath) {
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq === -1) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (!process.env[key]) process.env[key] = val;
+  }
+}
+loadEnv(path.join(__dirname, '.env'));
+
+const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
+const KEEP_FILES = (process.env.KEEP_FILES || 'false').toLowerCase() === 'true';
+const OWNER_CODE = (process.env.OWNER_CODE || '').trim();
+const FREE_LIMIT = 10;
+const VIP_PRICE_STARS = 50;
+const MAX_TG_BYTES = 49 * 1024 * 1024; // 49 MB (Telegram Bot API limit is 50 MB)
+
+// =========================================================================
+// 1b. USER, VIP & DOWNLOAD STATS (saved locally in stats.json)
+// =========================================================================
+function loadStats() {
+  try {
+    if (fs.existsSync(STATS_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(STATS_PATH, 'utf8'));
+      return {
+        admin_id: parsed.admin_id || '',
+        total_downloads: parsed.total_downloads || 0,
+        total_stars: parsed.total_stars || 0,
+        daily: parsed.daily || {},
+        users: parsed.users || {},
+      };
+    }
+  } catch {}
+  return { admin_id: '', total_downloads: 0, total_stars: 0, daily: {}, users: {} };
+}
+
+const stats = loadStats();
+if (process.env.ADMIN_ID && process.env.ADMIN_ID.trim()) {
+  stats.admin_id = process.env.ADMIN_ID.trim();
+}
+
+function isAdmin(userId) {
+  return Boolean(stats.admin_id && String(userId) === String(stats.admin_id));
+}
+
+function isVip(userId) {
+  if (isAdmin(userId)) return true;
+  const u = stats.users[String(userId)];
+  return Boolean(u && u.is_vip);
+}
+
+function getDownloadsLeft(userId) {
+  if (isVip(userId)) return Infinity;
+  const used = stats.users[String(userId)]?.downloads || 0;
+  return Math.max(0, FREE_LIMIT - used);
+}
+
+function saveStats() {
+  try {
+    fs.writeFileSync(STATS_PATH, JSON.stringify(stats, null, 2));
+  } catch (e) {
+    console.error('[Stats save error]', e.message);
+  }
+}
+
+function todayKey() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function trackUser(from) {
+  if (!from || !from.id) return;
+  const id = String(from.id);
+  const now = new Date().toISOString();
+  const prev = stats.users[id];
+  stats.users[id] = {
+    id,
+    username: from.username || prev?.username || '',
+    name: [from.first_name, from.last_name].filter(Boolean).join(' ') || prev?.name || 'User',
+    first_seen: prev?.first_seen || now,
+    last_seen: now,
+    downloads: prev?.downloads || 0,
+    is_vip: Boolean(prev?.is_vip),
+    vip_since: prev?.vip_since || null,
+    charge_id: prev?.charge_id || null,
+  };
+  saveStats();
+}
+
+function grantVip(userId, chargeId = 'manual', starsPaid = 0) {
+  const id = String(userId);
+  const now = new Date().toISOString();
+  if (!stats.users[id]) {
+    stats.users[id] = { id, username: '', name: `User ${id}`, first_seen: now, last_seen: now, downloads: 0 };
+  }
+  stats.users[id].is_vip = true;
+  stats.users[id].vip_since = now;
+  stats.users[id].charge_id = chargeId;
+  if (starsPaid > 0) {
+    stats.total_stars = (stats.total_stars || 0) + starsPaid;
+  }
+  saveStats();
+}
+
+function trackDownload(userId) {
+  stats.total_downloads = (stats.total_downloads || 0) + 1;
+  const day = todayKey();
+  stats.daily[day] = (stats.daily[day] || 0) + 1;
+  const id = String(userId);
+  if (stats.users[id]) {
+    stats.users[id].downloads = (stats.users[id].downloads || 0) + 1;
+    stats.users[id].last_seen = new Date().toISOString();
+  }
+  saveStats();
+}
+
+function formatStatsText() {
+  const allUsers = Object.values(stats.users);
+  const nowMs = Date.now();
+  const day = todayKey();
+  const active24h = allUsers.filter((u) => nowMs - new Date(u.last_seen).getTime() <= 24 * 3600_000).length;
+  const active7d = allUsers.filter((u) => nowMs - new Date(u.last_seen).getTime() <= 7 * 24 * 3600_000).length;
+  const vipCount = allUsers.filter((u) => u.is_vip).length;
+  const recent = [...allUsers]
+    .sort((a, b) => new Date(b.last_seen) - new Date(a.last_seen))
+    .slice(0, 10)
+    .map((u, i) => {
+      const badge = isAdmin(u.id) ? ' 🛡ADMIN' : (u.is_vip ? ' 👑VIP' : '');
+      return `${i + 1}. ${u.name}${u.username ? ` (@${u.username})` : ''}${badge} — 📥 ${u.downloads}`;
+    });
+
+  return [
+    '📊 Статистика бота @freedownoald_bot',
+    '',
+    `👥 Всего пользователей: ${allUsers.length}`,
+    `🟢 Активных за 24 часа: ${active24h}`,
+    `📅 Активных за 7 дней: ${active7d}`,
+    `👑 VIP пользователей: ${vipCount}`,
+    `⭐ Заработано звёзд: ${stats.total_stars || 0} ⭐`,
+    `📥 Всего скачиваний: ${stats.total_downloads || 0} (сегодня: ${stats.daily[day] || 0})`,
+    recent.length ? `\n🕒 Последние пользователи:\n${recent.join('\n')}` : '',
+  ].filter(Boolean).join('\n');
+}
+
+async function sendVipInvoice(chatId) {
+  return tgCall('sendInvoice', {
+    chat_id: chatId,
+    title: '♾️ Безлимит навсегда',
+    description: `Снимает лимит ${FREE_LIMIT} видео в @freedownoald_bot — скачивайте любые видео и MP3 с YouTube без ограничений!`,
+    payload: `vip_unlimited_${chatId}_${Date.now()}`,
+    provider_token: '',
+    currency: 'XTR',
+    prices: [{ label: 'Безлимит навсегда', amount: VIP_PRICE_STARS }],
+  });
+}
+
+// Locate yt-dlp and ffmpeg on this machine
+function findFirstExisting(candidates, fallbackCmd) {
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return fallbackCmd;
+}
+
+const YTDLP = findFirstExisting([
+  process.env.YTDLP_PATH,
+  path.join(process.env.LOCALAPPDATA || '', 'Python\\pythoncore-3.15-64\\Scripts\\yt-dlp.exe'),
+  'C:\\Users\\Администратор\\ronaldo-edit\\yt-dlp.exe',
+], 'yt-dlp');
+
+const FFMPEG = findFirstExisting([
+  process.env.FFMPEG_PATH,
+  'C:\\Users\\Администратор\\ielts-cartoon\\node_modules\\ffmpeg-static\\ffmpeg.exe',
+], 'ffmpeg');
+
+if (!BOT_TOKEN || BOT_TOKEN === 'PASTE_YOUR_BOT_TOKEN_HERE') {
+  console.error('\n[ОШИБКА] Не указан BOT_TOKEN!');
+  console.error('1. Откройте @BotFather в Telegram -> отправьте /newbot -> получите токен.');
+  console.error('2. Откройте файл .env в папке:', __dirname);
+  console.error('3. Вставьте токен в строку BOT_TOKEN=ваш_токен и запустите бота снова.\n');
+  process.exit(1);
+}
+
+const API_BASE = `https://api.telegram.org/bot${BOT_TOKEN}`;
+
+// =========================================================================
+// 2. TELEGRAM BOT API HELPERS (ZERO DEPENDENCIES, NATIVE FETCH)
+// =========================================================================
+async function tgCall(method, body = {}, isFormData = false) {
+  const res = await fetch(`${API_BASE}/${method}`, {
+    method: 'POST',
+    headers: isFormData ? undefined : { 'Content-Type': 'application/json' },
+    body: isFormData ? body : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({ ok: false, description: `HTTP ${res.status}` }));
+  if (!data.ok) {
+    throw new Error(`Telegram ${method}: ${data.description || res.status}`);
+  }
+  return data.result;
+}
+
+async function sendText(chatId, text, extra = {}) {
+  return tgCall('sendMessage', { chat_id: chatId, text, ...extra });
+}
+
+async function editText(chatId, messageId, text, extra = {}) {
+  try {
+    return await tgCall('editMessageText', { chat_id: chatId, message_id: messageId, text, ...extra });
+  } catch {
+    return null;
+  }
+}
+
+async function sendAction(chatId, action) {
+  try {
+    await tgCall('sendChatAction', { chat_id: chatId, action });
+  } catch {
+    // ignore
+  }
+}
+
+async function sendVideoFile(chatId, filePath, meta = {}) {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  form.append('supports_streaming', 'true');
+  if (meta.caption) form.append('caption', meta.caption.slice(0, 1020));
+  if (meta.duration) form.append('duration', String(Math.round(meta.duration)));
+  if (meta.width) form.append('width', String(meta.width));
+  if (meta.height) form.append('height', String(meta.height));
+
+  const videoBlob = await fs.openAsBlob(filePath, { type: 'video/mp4' });
+  form.append('video', videoBlob, path.basename(filePath));
+
+  if (meta.thumbPath && fs.existsSync(meta.thumbPath)) {
+    const thumbBlob = await fs.openAsBlob(meta.thumbPath, { type: 'image/jpeg' });
+    form.append('thumbnail', thumbBlob, 'thumb.jpg');
+  }
+
+  return tgCall('sendVideo', form, true);
+}
+
+async function sendPhotoFile(chatId, filePath, caption = '') {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  if (caption) form.append('caption', caption.slice(0, 1020));
+  const photoBlob = await fs.openAsBlob(filePath, { type: 'image/png' });
+  form.append('photo', photoBlob, path.basename(filePath));
+  return tgCall('sendPhoto', form, true);
+}
+
+async function sendAudioFile(chatId, filePath, meta = {}) {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  if (meta.caption) form.append('caption', meta.caption.slice(0, 1020));
+  if (meta.title) form.append('title', meta.title.slice(0, 100));
+  if (meta.performer) form.append('performer', meta.performer.slice(0, 100));
+  if (meta.duration) form.append('duration', String(Math.round(meta.duration)));
+
+  const audioBlob = await fs.openAsBlob(filePath, { type: 'audio/mpeg' });
+  form.append('audio', audioBlob, path.basename(filePath));
+
+  return tgCall('sendAudio', form, true);
+}
+
+// =========================================================================
+// 3. SUBPROCESS HELPERS (yt-dlp + ffmpeg)
+// =========================================================================
+function runProcess(bin, args, timeoutMs = 10 * 60 * 1000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`Timeout after ${timeoutMs / 1000}s`));
+    }, timeoutMs);
+
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(stderr.trim().split('\n').slice(-4).join('\n') || `Exit code ${code}`));
+    });
+  });
+}
+
+function extractYouTubeUrl(text) {
+  if (!text) return null;
+  const m = text.match(/https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com\/(?:watch\?[^\s]+|shorts\/[^\s]+|live\/[^\s]+)|youtu\.be\/[^\s]+)/i);
+  return m ? m[0].replace(/[),.;!?]+$/, '') : null;
+}
+
+function formatDuration(sec) {
+  if (!sec || !Number.isFinite(sec)) return '?:??';
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+    : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+async function probeMedia(filePath) {
+  try {
+    const child = spawn(FFMPEG, ['-i', filePath], { windowsHide: true });
+    let stderr = '';
+    await new Promise((resolve) => {
+      child.stderr.on('data', (d) => { stderr += d.toString(); });
+      child.on('close', resolve);
+      child.on('error', resolve);
+    });
+    const durM = stderr.match(/Duration:\s*(\d+):(\d+):(\d+\.\d+)/);
+    const resM = stderr.match(/Video:.*?(\d{2,4})x(\d{2,4})/);
+    const vCodecM = stderr.match(/Video:\s*([a-z0-9_]+)/i);
+    return {
+      duration: durM ? +durM[1] * 3600 + +durM[2] * 60 + +durM[3] : 0,
+      width: resM ? +resM[1] : 0,
+      height: resM ? +resM[2] : 0,
+      vcodec: vCodecM ? vCodecM[1].toLowerCase() : '',
+    };
+  } catch {
+    return { duration: 0, width: 0, height: 0, vcodec: '' };
+  }
+}
+
+async function makeThumb(videoPath, thumbPath) {
+  try {
+    await runProcess(FFMPEG, [
+      '-y', '-ss', '1', '-i', videoPath,
+      '-frames:v', '1',
+      '-vf', 'scale=320:320:force_original_aspect_ratio=decrease',
+      '-q:v', '5',
+      thumbPath,
+    ], 30_000);
+    return fs.existsSync(thumbPath) ? thumbPath : null;
+  } catch {
+    return null;
+  }
+}
+
+async function ensureTelegramCompatibleMp4(inPath, outPath, durationSec) {
+  const stat = fs.statSync(inPath);
+  const info = await probeMedia(inPath);
+  const isH264 = info.vcodec === 'h264';
+  const fitsLimit = stat.size <= MAX_TG_BYTES;
+
+  if (isH264 && fitsLimit) {
+    // Fast remux with +faststart so Telegram streams immediately
+    await runProcess(FFMPEG, [
+      '-y', '-i', inPath,
+      '-c', 'copy', '-movflags', '+faststart',
+      outPath,
+    ], 2 * 60 * 1000);
+    return outPath;
+  }
+
+  // Re-encode to H.264 + AAC and fit cleanly under 46 MB!
+  const dur = Math.max(1, info.duration || durationSec || 30);
+  const targetBits = 45 * 1024 * 1024 * 8;
+  const audioKbps = dur > 600 ? 64 : 128;
+  const totalKbps = Math.floor(targetBits / dur / 1000);
+  const videoKbps = Math.max(250, Math.min(3500, totalKbps - audioKbps));
+
+  const scaleFilter = videoKbps < 600
+    ? 'scale=-2:480'
+    : videoKbps < 1200
+      ? 'scale=-2:720'
+      : 'scale=trunc(iw/2)*2:trunc(ih/2)*2';
+
+  await runProcess(FFMPEG, [
+    '-y', '-i', inPath,
+    '-vf', scaleFilter,
+    '-c:v', 'libx264', '-preset', 'veryfast',
+    '-b:v', `${videoKbps}k`, '-maxrate', `${Math.round(videoKbps * 1.2)}k`, '-bufsize', `${videoKbps * 2}k`,
+    '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', `${audioKbps}k`,
+    '-movflags', '+faststart',
+    outPath,
+  ], 10 * 60 * 1000);
+
+  return outPath;
+}
+
+// =========================================================================
+// 4. URL CACHE & DOWNLOAD HANDLERS
+// =========================================================================
+const urlStore = new Map(); // shortKey -> { url, title, uploader, duration, ts }
+const activeUsers = new Set();
+
+function storeUrl(info) {
+  const key = crypto.randomBytes(5).toString('hex');
+  urlStore.set(key, { ...info, ts: Date.now() });
+  // Prune entries older than 1 hour
+  for (const [k, v] of urlStore) {
+    if (Date.now() - v.ts > 3600_000) urlStore.delete(k);
+  }
+  return key;
+}
+
+async function fetchVideoInfo(url) {
+  const { stdout } = await runProcess(YTDLP, [
+    '--dump-single-json',
+    '--no-playlist',
+    '--no-warnings',
+    url,
+  ], 60_000);
+  const data = JSON.parse(stdout);
+  return {
+    url,
+    title: data.title || 'YouTube Video',
+    uploader: data.uploader || data.channel || '',
+    duration: data.duration || 0,
+  };
+}
+
+async function handleDownload(chatId, userId, messageId, item, mode) {
+  // Check 10-video free limit (Admin & VIP are unlimited!)
+  if (getDownloadsLeft(userId) <= 0) {
+    await editText(
+      chatId,
+      messageId,
+      `🔒 Бесплатный лимит (${FREE_LIMIT} видео) исчерпан!\n\nЧтобы качать видео и MP3 с YouTube без ограничений навсегда, откройте ♾️ Безлимит за ${VIP_PRICE_STARS} ⭐ (Telegram Stars).`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: `⭐ Купить безлимит — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
+          ],
+        },
+      }
+    );
+    return;
+  }
+
+  if (activeUsers.has(chatId)) {
+    await sendText(chatId, '⏳ Подождите, предыдущее видео ещё скачивается.');
+    return;
+  }
+  activeUsers.add(chatId);
+
+  const jobId = crypto.randomBytes(4).toString('hex');
+  const rawBase = path.join(DOWNLOADS_DIR, `raw_${jobId}`);
+  const finalVideo = path.join(DOWNLOADS_DIR, `tg_${jobId}.mp4`);
+  const finalAudio = path.join(DOWNLOADS_DIR, `tg_${jobId}.mp3`);
+  const thumbPath = path.join(DOWNLOADS_DIR, `thumb_${jobId}.jpg`);
+  const toClean = [finalVideo, finalAudio, thumbPath];
+
+  try {
+    await sendAction(chatId, mode === 'mp3' ? 'upload_voice' : 'upload_video');
+
+    if (mode === 'mp3') {
+      await editText(chatId, messageId, `🎵 Скачиваю аудио...\n${item.title}`);
+      await runProcess(YTDLP, [
+        '--no-playlist',
+        '--no-warnings',
+        '--ffmpeg-location', FFMPEG,
+        '-x', '--audio-format', 'mp3', '--audio-quality', '192K',
+        '-o', `${rawBase}.%(ext)s`,
+        item.url,
+      ]);
+
+      const mp3File = fs.readdirSync(DOWNLOADS_DIR)
+        .map((f) => path.join(DOWNLOADS_DIR, f))
+        .find((f) => f.startsWith(rawBase) && f.endsWith('.mp3'));
+      if (!mp3File) throw new Error('Не удалось извлечь MP3');
+      toClean.push(mp3File);
+
+      if (fs.statSync(mp3File).size > MAX_TG_BYTES) {
+        throw new Error('Аудио больше 50 МБ — Telegram не разрешает ботам отправлять такие большие файлы.');
+      }
+
+      await editText(chatId, messageId, `📤 Отправляю MP3 в Telegram...\n${item.title}`);
+      await sendAudioFile(chatId, mp3File, {
+        title: item.title,
+        performer: item.uploader,
+        duration: item.duration,
+        caption: `🎵 ${item.title}`,
+      });
+      trackDownload(userId);
+      const leftAfterMp3 = getDownloadsLeft(userId);
+      const limitNoteMp3 = leftAfterMp3 === Infinity ? '♾️ Безлимит' : `Осталось бесплатно: ${leftAfterMp3}/${FREE_LIMIT}`;
+      await editText(chatId, messageId, `✅ Готово! ${item.title}\n${limitNoteMp3}`);
+      return;
+    }
+
+    // Video mode: auto | 1080 | 720 | 480 | 360
+    const label = mode === 'auto' ? 'лучшее до 50 МБ' : `${mode}p`;
+    await editText(chatId, messageId, `⬇️ Скачиваю видео (${label})...\n${item.title}`);
+
+    let fmt;
+    if (mode === 'auto') {
+      fmt = 'bestvideo[height<=1080][vcodec^=avc1][filesize<45M]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[ext=mp4]/best';
+    } else {
+      const h = parseInt(mode, 10) || 720;
+      fmt = `bestvideo[height<=${h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`;
+    }
+
+    await runProcess(YTDLP, [
+      '--no-playlist',
+      '--no-warnings',
+      '--ffmpeg-location', FFMPEG,
+      '-f', fmt,
+      '--merge-output-format', 'mp4',
+      '-o', `${rawBase}.%(ext)s`,
+      item.url,
+    ]);
+
+    const rawFile = fs.readdirSync(DOWNLOADS_DIR)
+      .map((f) => path.join(DOWNLOADS_DIR, f))
+      .find((f) => f.startsWith(rawBase));
+    if (!rawFile) throw new Error('yt-dlp не сохранил видеофайл');
+    toClean.push(rawFile);
+
+    const rawMb = (fs.statSync(rawFile).size / (1024 * 1024)).toFixed(1);
+    await editText(chatId, messageId, `⚙️ Подготавливаю MP4 для Telegram (${rawMb} МБ)...\n${item.title}`);
+    await sendAction(chatId, 'upload_video');
+
+    await ensureTelegramCompatibleMp4(rawFile, finalVideo, item.duration);
+
+    const finalStat = fs.statSync(finalVideo);
+    if (finalStat.size > 50 * 1024 * 1024) {
+      throw new Error(`Файл получился ${(finalStat.size / 1048576).toFixed(1)} МБ (лимит Telegram для ботов — 50 МБ). Попробуйте качество 480p или 360p.`);
+    }
+
+    const meta = await probeMedia(finalVideo);
+    const thumb = await makeThumb(finalVideo, thumbPath);
+
+    await editText(
+      chatId,
+      messageId,
+      `📤 Отправляю видео (${(finalStat.size / 1048576).toFixed(1)} МБ, ${meta.width}x${meta.height})...`
+    );
+    await sendAction(chatId, 'upload_video');
+
+    await sendVideoFile(chatId, finalVideo, {
+      caption: `🎬 ${item.title}\n⏱ ${formatDuration(meta.duration || item.duration)}`,
+      duration: meta.duration || item.duration,
+      width: meta.width,
+      height: meta.height,
+      thumbPath: thumb,
+    });
+
+    trackDownload(userId);
+    const leftAfter = getDownloadsLeft(userId);
+    const limitNote = leftAfter === Infinity ? '♾️ Безлимит' : `Осталось бесплатно: ${leftAfter}/${FREE_LIMIT}`;
+    await editText(chatId, messageId, `✅ Видео отправлено!\n${item.title}\n${limitNote}`);
+  } catch (err) {
+    console.error('[Download error]', err.message);
+    await editText(chatId, messageId, `❌ Ошибка при скачивании:\n${err.message.slice(0, 400)}`);
+  } finally {
+    activeUsers.delete(chatId);
+    if (!KEEP_FILES) {
+      for (const f of toClean) {
+        try { if (f && fs.existsSync(f)) fs.unlinkSync(f); } catch {}
+      }
+    }
+  }
+}
+
+// =========================================================================
+// 5. UPDATE DISPATCHER & LONG POLLING LOOP
+// =========================================================================
+async function handleUpdate(upd) {
+  // 1. Telegram Stars Pre-Checkout (MUST respond within 10s!)
+  if (upd.pre_checkout_query) {
+    try {
+      await tgCall('answerPreCheckoutQuery', {
+        pre_checkout_query_id: upd.pre_checkout_query.id,
+        ok: true,
+      });
+    } catch (e) {
+      console.error('[PreCheckout error]', e.message);
+    }
+    return;
+  }
+
+  // 2. Telegram Stars Successful Payment
+  if (upd.message && upd.message.successful_payment) {
+    const msg = upd.message;
+    const sp = msg.successful_payment;
+    trackUser(msg.from);
+    grantVip(msg.from.id, sp.telegram_payment_charge_id, sp.total_amount || VIP_PRICE_STARS);
+    console.log(`[VIP PAID] User ${msg.from.id} (@${msg.from.username || ''}) paid ${sp.total_amount} ${sp.currency}`);
+    await sendText(
+      msg.chat.id,
+      `🎉 Оплата ${sp.total_amount} ⭐ прошла успешно!\n\n👑 Вам открыт ♾️ БЕЗЛИМИТ навсегда. Просто отправляйте любые ссылки с YouTube и скачивайте без ограничений!`
+    );
+    return;
+  }
+
+  if (upd.message && upd.message.text) {
+    const chatId = upd.message.chat.id;
+    const userId = upd.message.from?.id || chatId;
+    const text = upd.message.text.trim();
+    trackUser(upd.message.from);
+
+    if (text === '/myid') {
+      await sendText(chatId, `🆔 Ваш Telegram ID: ${userId}`);
+      return;
+    }
+
+    if (text.startsWith('/owner')) {
+      const code = text.split(/\s+/)[1] || '';
+      if (OWNER_CODE && code === OWNER_CODE) {
+        stats.admin_id = String(userId);
+        saveStats();
+        await sendText(
+          chatId,
+          `🛡 Вы назначены владельцем бота!\n\n• Для вас скачивание ♾️ БЕСПЛАТНО и без лимитов навсегда.\n• Вам доступны команды /stats и /grant <user_id>.`
+        );
+      } else {
+        await sendText(chatId, '❌ Неверный код владельца.');
+      }
+      return;
+    }
+
+    if (text.startsWith('/grant')) {
+      if (!isAdmin(userId)) {
+        await sendText(chatId, '⛔ Команда доступна только владельцу бота.');
+        return;
+      }
+      const targetId = text.split(/\s+/)[1];
+      if (!targetId) {
+        await sendText(chatId, 'Использование: /grant <telegram_user_id>');
+        return;
+      }
+      grantVip(targetId, 'admin_gift', 0);
+      await sendText(chatId, `👑 Пользователю ${targetId} выдан бесплатный ♾️ безлимит!`);
+      return;
+    }
+
+    if (text === '/stats') {
+      if (stats.admin_id && !isAdmin(userId)) {
+        await sendText(chatId, '⛔ Команда доступна только владельцу бота.');
+        return;
+      }
+      await sendText(chatId, formatStatsText());
+      return;
+    }
+
+    if (text === '/vip' || text === '/buy') {
+      if (isVip(userId)) {
+        await sendText(chatId, isAdmin(userId) ? '🛡 Вы владелец бота — у вас ♾️ бесплатный безлимит навсегда!' : '👑 У вас уже активен ♾️ БЕЗЛИМИТ навсегда!');
+        return;
+      }
+      await sendVipInvoice(chatId);
+      return;
+    }
+
+    if (text === '/paysupport') {
+      await sendText(chatId, '⭐ По вопросам оплаты Telegram Stars обращайтесь к владельцу бота.');
+      return;
+    }
+
+    if (text === '/start' || text === '/help') {
+      const left = getDownloadsLeft(userId);
+      const statusLine = isAdmin(userId)
+        ? '🛡 Статус: Владелец (♾️ бесплатно)'
+        : left === Infinity
+          ? '👑 Статус: VIP (♾️ безлимит)'
+          : `🎁 Бесплатных скачиваний: ${left}/${FREE_LIMIT} (далее ♾️ безлимит — ${VIP_PRICE_STARS} ⭐)`;
+      const welcome =
+        `👋 Привет! Скинь мне любую ссылку на YouTube (обычное видео или Shorts) — я скачаю и пришлю его прямо сюда как обычное видео MP4.\n\n${statusLine}\n\nПример:\nhttps://www.youtube.com/shorts/jo6JfpOIryk`;
+      if (fs.existsSync(AVATAR_PATH)) {
+        await sendPhotoFile(chatId, AVATAR_PATH, welcome);
+      } else {
+        await sendText(chatId, welcome);
+      }
+      return;
+    }
+
+    if (text === '/avatar') {
+      if (fs.existsSync(AVATAR_PATH)) {
+        await sendPhotoFile(chatId, AVATAR_PATH, '🖼 Аватарка бота — перешлите её в @BotFather после команды /setuserpic');
+      } else {
+        await sendText(chatId, 'Файл bot_avatar.png не найден.');
+      }
+      return;
+    }
+
+    const url = extractYouTubeUrl(text);
+    if (!url) {
+      await sendText(chatId, '🔗 Пришлите ссылку на видео с YouTube (youtube.com или youtu.be).');
+      return;
+    }
+
+    if (getDownloadsLeft(userId) <= 0) {
+      await sendText(
+        chatId,
+        `🔒 Вы уже использовали все ${FREE_LIMIT} бесплатных скачиваний!\n\nЧтобы качать без ограничений навсегда, купите ♾️ Безлимит за ${VIP_PRICE_STARS} ⭐ (Telegram Stars).`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: `⭐ Купить безлимит — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
+            ],
+          },
+        }
+      );
+      return;
+    }
+
+    const statusMsg = await sendText(chatId, '🔎 Получаю информацию о видео...');
+    try {
+      const info = await fetchVideoInfo(url);
+      const key = storeUrl(info);
+      const durStr = formatDuration(info.duration);
+
+      await editText(
+        chatId,
+        statusMsg.message_id,
+        `🎬 ${info.title}\n👤 ${info.uploader || 'YouTube'} | ⏱ ${durStr}\n\nВыберите формат:`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: '⚡ Скачать обычное видео (Авто)', callback_data: `dl:${key}:auto` }],
+              [
+                { text: '🔥 1080p', callback_data: `dl:${key}:1080` },
+                { text: '🎬 720p', callback_data: `dl:${key}:720` },
+                { text: '📱 480p', callback_data: `dl:${key}:480` },
+              ],
+              [
+                { text: '📱 360p (для длинных)', callback_data: `dl:${key}:360` },
+                { text: '🎵 Только аудио MP3', callback_data: `dl:${key}:mp3` },
+              ],
+            ],
+          },
+        }
+      );
+    } catch (err) {
+      console.error('[Info error]', err.message);
+      await editText(chatId, statusMsg.message_id, `❌ Не удалось открыть ссылку:\n${err.message.slice(0, 350)}`);
+    }
+    return;
+  }
+
+  if (upd.callback_query) {
+    const cq = upd.callback_query;
+    trackUser(cq.from);
+    const data = cq.data || '';
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
+    } catch {}
+
+    if (data === 'buy_vip') {
+      if (isVip(cq.from.id)) {
+        await sendText(cq.message.chat.id, '👑 У вас уже открыт ♾️ БЕЗЛИМИТ!');
+      } else {
+        await sendVipInvoice(cq.message.chat.id);
+      }
+      return;
+    }
+
+    if (data.startsWith('dl:')) {
+      const [, key, mode] = data.split(':');
+      const item = urlStore.get(key);
+      if (!item) {
+        await editText(cq.message.chat.id, cq.message.message_id, '⌛ Кнопка устарела. Отправьте ссылку ещё раз.');
+        return;
+      }
+      // Run download asynchronously so polling stays responsive
+      handleDownload(cq.message.chat.id, cq.from.id, cq.message.message_id, item, mode);
+    }
+  }
+}
+
+async function main() {
+  // Optional HTTP healthcheck server for cloud platforms (Render / Koyeb / Railway)
+  if (process.env.PORT) {
+    const port = Number(process.env.PORT);
+    http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('OK - YouTube Telegram Bot is running 24/7');
+    }).listen(port, '0.0.0.0', () => {
+      console.log(`🌐 Healthcheck server listening on port ${port}`);
+    });
+  }
+
+  const me = await tgCall('getMe');
+  console.log('==============================================');
+  console.log(`✅ Бот запущен: @${me.username} (${me.first_name})`);
+  console.log(`   yt-dlp : ${YTDLP}`);
+  console.log(`   ffmpeg : ${FFMPEG}`);
+  console.log(`   Хранить файлы на диске: ${KEEP_FILES ? 'ДА (downloads/)' : 'НЕТ (автоочистка)'}`);
+  console.log('==============================================');
+
+  let offset = 0;
+  while (true) {
+    try {
+      const updates = await tgCall('getUpdates', {
+        offset,
+        timeout: 30,
+        allowed_updates: ['message', 'callback_query', 'pre_checkout_query'],
+      });
+      for (const upd of updates) {
+        offset = upd.update_id + 1;
+        handleUpdate(upd).catch((e) => console.error('[Update error]', e.message));
+      }
+    } catch (err) {
+      console.error('[Polling error]', err.message);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error('[Fatal]', err.message);
+  process.exit(1);
+});
