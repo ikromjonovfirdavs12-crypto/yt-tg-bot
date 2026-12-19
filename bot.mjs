@@ -10,6 +10,7 @@ const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __d
 const DOWNLOADS_DIR = path.join(DATA_DIR, 'downloads');
 const AVATAR_PATH = path.join(__dirname, 'bot_avatar.png');
 const STATS_PATH = path.join(DATA_DIR, 'stats.json');
+const COOKIES_PATH = path.join(DATA_DIR, 'cookies.txt');
 fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
 
 // =========================================================================
@@ -39,6 +40,40 @@ const OWNER_CODE = (process.env.OWNER_CODE || '').trim();
 const FREE_LIMIT = 10;
 const VIP_PRICE_STARS = 50;
 const MAX_TG_BYTES = 49 * 1024 * 1024; // 49 MB (Telegram Bot API limit is 50 MB)
+
+// Optional official YouTube cookies from env (YT_COOKIES_B64 or YT_COOKIES) for cloud datacenter IPs
+if (process.env.YT_COOKIES_B64 && process.env.YT_COOKIES_B64.trim()) {
+  try {
+    const decoded = Buffer.from(process.env.YT_COOKIES_B64.trim(), 'base64').toString('utf8');
+    fs.writeFileSync(COOKIES_PATH, decoded, 'utf8');
+    console.log('🍪 Загружены YouTube cookies из YT_COOKIES_B64');
+  } catch (e) {
+    console.error('[Cookies decode error]', e.message);
+  }
+} else if (process.env.YT_COOKIES && process.env.YT_COOKIES.trim()) {
+  fs.writeFileSync(COOKIES_PATH, process.env.YT_COOKIES.trim(), 'utf8');
+  console.log('🍪 Загружены YouTube cookies из YT_COOKIES');
+}
+
+function getYtDlpCommonArgs() {
+  const args = ['--no-playlist', '--no-warnings', '--js-runtimes', 'node'];
+  if (fs.existsSync(COOKIES_PATH) && fs.statSync(COOKIES_PATH).size > 20) {
+    args.push('--cookies', COOKIES_PATH);
+  }
+  return args;
+}
+
+function formatYtError(errMsg) {
+  if (/Sign in to confirm you.*not a bot|cookies/i.test(errMsg)) {
+    return (
+      '🔐 YouTube требует авторизацию для серверного IP облака.\n\n' +
+      'Владельцу бота нужно один раз загрузить файл cookies.txt от YouTube:\n' +
+      '1) Войдите как владелец: /owner <код>\n' +
+      '2) Отправьте файл cookies.txt прямо в этот чат (или задайте переменную YT_COOKIES_B64 в Render).'
+    );
+  }
+  return errMsg.slice(0, 350);
+}
 
 // =========================================================================
 // 1b. USER, VIP & DOWNLOAD STATS (saved locally in stats.json)
@@ -430,8 +465,7 @@ function storeUrl(info) {
 async function fetchVideoInfo(url) {
   const { stdout } = await runProcess(YTDLP, [
     '--dump-single-json',
-    '--no-playlist',
-    '--no-warnings',
+    ...getYtDlpCommonArgs(),
     url,
   ], 60_000);
   const data = JSON.parse(stdout);
@@ -480,8 +514,7 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
     if (mode === 'mp3') {
       await editText(chatId, messageId, `🎵 Скачиваю аудио...\n${item.title}`);
       await runProcess(YTDLP, [
-        '--no-playlist',
-        '--no-warnings',
+        ...getYtDlpCommonArgs(),
         '--ffmpeg-location', FFMPEG,
         '-x', '--audio-format', 'mp3', '--audio-quality', '192K',
         '-o', `${rawBase}.%(ext)s`,
@@ -525,8 +558,7 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
     }
 
     await runProcess(YTDLP, [
-      '--no-playlist',
-      '--no-warnings',
+      ...getYtDlpCommonArgs(),
       '--ffmpeg-location', FFMPEG,
       '-f', fmt,
       '--merge-output-format', 'mp4',
@@ -575,7 +607,7 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
     await editText(chatId, messageId, `✅ Видео отправлено!\n${item.title}\n${limitNote}`);
   } catch (err) {
     console.error('[Download error]', err.message);
-    await editText(chatId, messageId, `❌ Ошибка при скачивании:\n${err.message.slice(0, 400)}`);
+    await editText(chatId, messageId, `❌ Ошибка при скачивании:\n${formatYtError(err.message)}`);
   } finally {
     activeUsers.delete(chatId);
     if (!KEEP_FILES) {
@@ -617,6 +649,35 @@ async function handleUpdate(upd) {
     return;
   }
 
+  // 2b. Owner uploading cookies.txt directly via Telegram document
+  if (upd.message && upd.message.document) {
+    const msg = upd.message;
+    const chatId = msg.chat.id;
+    const userId = msg.from?.id || chatId;
+    trackUser(msg.from);
+    const fname = (msg.document.file_name || '').toLowerCase();
+    if (fname.endsWith('.txt') && fname.includes('cookie')) {
+      if (!isAdmin(userId)) {
+        await sendText(chatId, '⛔ Загружать cookies.txt может только владелец бота (сначала выполните /owner <код>).');
+        return;
+      }
+      try {
+        const fileInfo = await tgCall('getFile', { file_id: msg.document.file_id });
+        const dlRes = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${fileInfo.file_path}`);
+        const content = await dlRes.text();
+        if (!content.includes('youtube.com') && !content.includes('Netscape')) {
+          await sendText(chatId, '⚠️ Файл не похож на Netscape cookies.txt для YouTube.');
+          return;
+        }
+        fs.writeFileSync(COOKIES_PATH, content, 'utf8');
+        await sendText(chatId, '🍪 YouTube cookies.txt успешно загружены! Теперь можно скачивать видео с YouTube.');
+      } catch (e) {
+        await sendText(chatId, `❌ Не удалось сохранить cookies.txt: ${e.message}`);
+      }
+      return;
+    }
+  }
+
   if (upd.message && upd.message.text) {
     const chatId = upd.message.chat.id;
     const userId = upd.message.from?.id || chatId;
@@ -655,6 +716,16 @@ async function handleUpdate(upd) {
       }
       grantVip(targetId, 'admin_gift', 0);
       await sendText(chatId, `👑 Пользователю ${targetId} выдан бесплатный ♾️ безлимит!`);
+      return;
+    }
+
+    if (text === '/clearcookies') {
+      if (!isAdmin(userId)) {
+        await sendText(chatId, '⛔ Команда доступна только владельцу бота.');
+        return;
+      }
+      if (fs.existsSync(COOKIES_PATH)) fs.unlinkSync(COOKIES_PATH);
+      await sendText(chatId, '🗑 Файл cookies.txt удалён.');
       return;
     }
 
@@ -757,7 +828,7 @@ async function handleUpdate(upd) {
       );
     } catch (err) {
       console.error('[Info error]', err.message);
-      await editText(chatId, statusMsg.message_id, `❌ Не удалось открыть ссылку:\n${err.message.slice(0, 350)}`);
+      await editText(chatId, statusMsg.message_id, `❌ Не удалось открыть ссылку:\n${formatYtError(err.message)}`);
     }
     return;
   }
