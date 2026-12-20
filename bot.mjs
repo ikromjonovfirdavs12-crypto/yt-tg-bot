@@ -41,7 +41,7 @@ loadEnv(path.join(__dirname, '.env'));
 const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
 const KEEP_FILES = (process.env.KEEP_FILES || 'false').toLowerCase() === 'true';
 const OWNER_CODE = (process.env.OWNER_CODE || '').trim();
-const FREE_LIMIT = 10;
+const FREE_LIMIT = 5;
 const VIP_PRICE_STARS = 50;
 const MAX_TG_BYTES = 49 * 1024 * 1024; // 49 MB (Telegram Bot API limit is 50 MB)
 
@@ -525,7 +525,7 @@ async function fetchVideoInfo(url) {
 }
 
 async function handleDownload(chatId, userId, messageId, item, mode) {
-  // Check 10-video free limit (Admin & VIP are unlimited!)
+  // Check 5-video free limit (Admin & VIP are unlimited!)
   if (getDownloadsLeft(userId) <= 0) {
     await editText(
       chatId,
