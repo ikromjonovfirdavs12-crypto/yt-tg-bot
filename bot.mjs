@@ -1,9 +1,13 @@
 import fs from 'node:fs';
+import dns from 'node:dns';
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+// Prefer IPv4 on Windows so Telegram Bot API never stalls on broken IPv6 routes
+dns.setDefaultResultOrder('ipv4first');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
@@ -56,7 +60,15 @@ if (process.env.YT_COOKIES_B64 && process.env.YT_COOKIES_B64.trim()) {
 }
 
 function getYtDlpCommonArgs() {
-  const args = ['--no-playlist', '--no-warnings', '--js-runtimes', 'node'];
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--no-write-subs',
+    '--concurrent-fragments', '4',
+    '--socket-timeout', '15',
+    '--extractor-retries', '2',
+    '--js-runtimes', 'node',
+  ];
   if (fs.existsSync(COOKIES_PATH) && fs.statSync(COOKIES_PATH).size > 20) {
     args.push('--cookies', COOKIES_PATH);
   }
@@ -391,12 +403,12 @@ async function probeMedia(filePath) {
 async function makeThumb(videoPath, thumbPath) {
   try {
     await runProcess(FFMPEG, [
-      '-y', '-ss', '1', '-i', videoPath,
+      '-y', '-ss', '0.5', '-i', videoPath,
       '-frames:v', '1',
       '-vf', 'scale=320:320:force_original_aspect_ratio=decrease',
-      '-q:v', '5',
+      '-q:v', '7',
       thumbPath,
-    ], 30_000);
+    ], 15_000);
     return fs.existsSync(thumbPath) ? thumbPath : null;
   } catch {
     return null;
@@ -410,40 +422,42 @@ async function ensureTelegramCompatibleMp4(inPath, outPath, durationSec) {
   const fitsLimit = stat.size <= MAX_TG_BYTES;
 
   if (isH264 && fitsLimit) {
-    // Fast remux with +faststart so Telegram streams immediately
+    // Already faststart H.264 MP4 from yt-dlp? Skip remux completely (0.0s)!
+    if (inPath.toLowerCase().endsWith('.mp4')) {
+      return { path: inPath, info };
+    }
     await runProcess(FFMPEG, [
       '-y', '-i', inPath,
       '-c', 'copy', '-movflags', '+faststart',
       outPath,
-    ], 2 * 60 * 1000);
-    return outPath;
+    ], 60_000);
+    return { path: outPath, info };
   }
 
-  // Re-encode to H.264 + AAC and fit cleanly under 46 MB!
+  // Only re-encode when strictly necessary (>49 MB or non-H264), using ultrafast preset for low-CPU cloud!
   const dur = Math.max(1, info.duration || durationSec || 30);
-  const targetBits = 45 * 1024 * 1024 * 8;
-  const audioKbps = dur > 600 ? 64 : 128;
+  const targetBits = 44 * 1024 * 1024 * 8;
+  const audioKbps = dur > 600 ? 64 : 96;
   const totalKbps = Math.floor(targetBits / dur / 1000);
-  const videoKbps = Math.max(250, Math.min(3500, totalKbps - audioKbps));
+  const videoKbps = Math.max(250, Math.min(2400, totalKbps - audioKbps));
 
   const scaleFilter = videoKbps < 600
     ? 'scale=-2:480'
-    : videoKbps < 1200
-      ? 'scale=-2:720'
-      : 'scale=trunc(iw/2)*2:trunc(ih/2)*2';
+    : 'scale=-2:720';
 
   await runProcess(FFMPEG, [
     '-y', '-i', inPath,
     '-vf', scaleFilter,
-    '-c:v', 'libx264', '-preset', 'veryfast',
-    '-b:v', `${videoKbps}k`, '-maxrate', `${Math.round(videoKbps * 1.2)}k`, '-bufsize', `${videoKbps * 2}k`,
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '26',
+    '-maxrate', `${Math.round(videoKbps * 1.15)}k`, '-bufsize', `${videoKbps * 2}k`,
     '-pix_fmt', 'yuv420p',
     '-c:a', 'aac', '-b:a', `${audioKbps}k`,
     '-movflags', '+faststart',
     outPath,
   ], 10 * 60 * 1000);
 
-  return outPath;
+  const outInfo = await probeMedia(outPath);
+  return { path: outPath, info: outInfo };
 }
 
 // =========================================================================
@@ -462,12 +476,28 @@ function storeUrl(info) {
   return key;
 }
 
+// Ultra-fast metadata lookup via YouTube oEmbed (~150ms instead of 8-10s yt-dlp!)
 async function fetchVideoInfo(url) {
+  try {
+    const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`, {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      return {
+        url,
+        title: data.title || 'YouTube Video',
+        uploader: data.author_name || 'YouTube',
+        duration: 0,
+      };
+    }
+  } catch {}
+  // Fallback to yt-dlp only if oEmbed unavailable
   const { stdout } = await runProcess(YTDLP, [
     '--dump-single-json',
     ...getYtDlpCommonArgs(),
     url,
-  ], 60_000);
+  ], 45_000);
   const data = JSON.parse(stdout);
   return {
     url,
@@ -545,16 +575,17 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
       return;
     }
 
-    // Video mode: auto | 1080 | 720 | 480 | 360
-    const label = mode === 'auto' ? 'лучшее до 50 МБ' : `${mode}p`;
+    // Video mode: auto (fast 720p H.264 MP4 — zero re-encode!) | 1080 | 720 | 480 | 360
+    const label = mode === 'auto' ? '⚡ быстро 720p' : `${mode}p`;
     await editText(chatId, messageId, `⬇️ Скачиваю видео (${label})...\n${item.title}`);
 
     let fmt;
     if (mode === 'auto') {
-      fmt = 'bestvideo[height<=1080][vcodec^=avc1][filesize<45M]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[ext=mp4]/best';
+      // Strictly prefer native H.264 (avc1) + AAC <= 720p so ZERO slow ffmpeg re-encoding is needed!
+      fmt = 'best[height<=720][ext=mp4][vcodec^=avc1][filesize<48M]/bestvideo[height<=720][vcodec^=avc1][filesize<44M]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best';
     } else {
       const h = parseInt(mode, 10) || 720;
-      fmt = `bestvideo[height<=${h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`;
+      fmt = `best[height<=${h}][ext=mp4][vcodec^=avc1][filesize<48M]/bestvideo[height<=${h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`;
     }
 
     await runProcess(YTDLP, [
@@ -562,6 +593,7 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
       '--ffmpeg-location', FFMPEG,
       '-f', fmt,
       '--merge-output-format', 'mp4',
+      '--postprocessor-args', 'Merger+ffmpeg:-movflags +faststart',
       '-o', `${rawBase}.%(ext)s`,
       item.url,
     ]);
@@ -572,19 +604,13 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
     if (!rawFile) throw new Error('yt-dlp не сохранил видеофайл');
     toClean.push(rawFile);
 
-    const rawMb = (fs.statSync(rawFile).size / (1024 * 1024)).toFixed(1);
-    await editText(chatId, messageId, `⚙️ Подготавливаю MP4 для Telegram (${rawMb} МБ)...\n${item.title}`);
-    await sendAction(chatId, 'upload_video');
-
-    await ensureTelegramCompatibleMp4(rawFile, finalVideo, item.duration);
-
-    const finalStat = fs.statSync(finalVideo);
+    const { path: readyPath, info: meta } = await ensureTelegramCompatibleMp4(rawFile, finalVideo, item.duration);
+    const finalStat = fs.statSync(readyPath);
     if (finalStat.size > 50 * 1024 * 1024) {
-      throw new Error(`Файл получился ${(finalStat.size / 1048576).toFixed(1)} МБ (лимит Telegram для ботов — 50 МБ). Попробуйте качество 480p или 360p.`);
+      throw new Error(`Файл получился ${(finalStat.size / 1048576).toFixed(1)} МБ (лимит Telegram для ботов — 50 МБ). Попробуйте 480p или 360p.`);
     }
 
-    const meta = await probeMedia(finalVideo);
-    const thumb = await makeThumb(finalVideo, thumbPath);
+    const thumb = await makeThumb(readyPath, thumbPath);
 
     await editText(
       chatId,
@@ -593,8 +619,8 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
     );
     await sendAction(chatId, 'upload_video');
 
-    await sendVideoFile(chatId, finalVideo, {
-      caption: `🎬 ${item.title}\n⏱ ${formatDuration(meta.duration || item.duration)}`,
+    await sendVideoFile(chatId, readyPath, {
+      caption: `🎬 ${item.title}${meta.duration ? `\n⏱ ${formatDuration(meta.duration)}` : ''}`,
       duration: meta.duration || item.duration,
       width: meta.width,
       height: meta.height,
@@ -803,16 +829,16 @@ async function handleUpdate(upd) {
     try {
       const info = await fetchVideoInfo(url);
       const key = storeUrl(info);
-      const durStr = formatDuration(info.duration);
+      const durPart = info.duration ? ` | ⏱ ${formatDuration(info.duration)}` : '';
 
       await editText(
         chatId,
         statusMsg.message_id,
-        `🎬 ${info.title}\n👤 ${info.uploader || 'YouTube'} | ⏱ ${durStr}\n\nВыберите формат:`,
+        `🎬 ${info.title}\n👤 ${info.uploader || 'YouTube'}${durPart}\n\nВыберите формат:`,
         {
           reply_markup: {
             inline_keyboard: [
-              [{ text: '⚡ Скачать обычное видео (Авто)', callback_data: `dl:${key}:auto` }],
+              [{ text: '⚡ Скачать быстро (Авто 720p)', callback_data: `dl:${key}:auto` }],
               [
                 { text: '🔥 1080p', callback_data: `dl:${key}:1080` },
                 { text: '🎬 720p', callback_data: `dl:${key}:720` },
