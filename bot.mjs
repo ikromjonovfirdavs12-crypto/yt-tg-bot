@@ -389,14 +389,16 @@ async function probeMedia(filePath) {
     const durM = stderr.match(/Duration:\s*(\d+):(\d+):(\d+\.\d+)/);
     const resM = stderr.match(/Video:.*?(\d{2,4})x(\d{2,4})/);
     const vCodecM = stderr.match(/Video:\s*([a-z0-9_]+)/i);
+    const aCodecM = stderr.match(/Audio:\s*([a-z0-9_]+)/i);
     return {
       duration: durM ? +durM[1] * 3600 + +durM[2] * 60 + +durM[3] : 0,
       width: resM ? +resM[1] : 0,
       height: resM ? +resM[2] : 0,
       vcodec: vCodecM ? vCodecM[1].toLowerCase() : '',
+      acodec: aCodecM ? aCodecM[1].toLowerCase() : '',
     };
   } catch {
-    return { duration: 0, width: 0, height: 0, vcodec: '' };
+    return { duration: 0, width: 0, height: 0, vcodec: '', acodec: '' };
   }
 }
 
@@ -419,10 +421,11 @@ async function ensureTelegramCompatibleMp4(inPath, outPath, durationSec) {
   const stat = fs.statSync(inPath);
   const info = await probeMedia(inPath);
   const isH264 = info.vcodec === 'h264';
+  const isAac = info.acodec === 'aac';
   const fitsLimit = stat.size <= MAX_TG_BYTES;
 
-  if (isH264 && fitsLimit) {
-    // Already faststart H.264 MP4 from yt-dlp? Skip remux completely (0.0s)!
+  if (isH264 && isAac && fitsLimit) {
+    // Already faststart H.264 + AAC MP4 — zero processing (0.0s)!
     if (inPath.toLowerCase().endsWith('.mp4')) {
       return { path: inPath, info };
     }
@@ -432,6 +435,19 @@ async function ensureTelegramCompatibleMp4(inPath, outPath, durationSec) {
       outPath,
     ], 60_000);
     return { path: outPath, info };
+  }
+
+  if (isH264 && !isAac && fitsLimit) {
+    // Video is already H.264, only audio is Opus/WebM -> instant video copy + fast AAC audio convert (~0.3s)!
+    await runProcess(FFMPEG, [
+      '-y', '-i', inPath,
+      '-c:v', 'copy',
+      '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+      '-movflags', '+faststart',
+      outPath,
+    ], 90_000);
+    const outInfo = await probeMedia(outPath);
+    return { path: outPath, info: outInfo };
   }
 
   // Only re-encode when strictly necessary (>49 MB or non-H264), using ultrafast preset for low-CPU cloud!
@@ -581,11 +597,11 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
 
     let fmt;
     if (mode === 'auto') {
-      // Strictly prefer native H.264 (avc1) + AAC <= 720p so ZERO slow ffmpeg re-encoding is needed!
-      fmt = 'best[height<=720][ext=mp4][vcodec^=avc1][filesize<48M]/bestvideo[height<=720][vcodec^=avc1][filesize<44M]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best';
+      // Strictly require BOTH video + audio; prefer native H.264 (avc1) + AAC <= 720p for instant speed!
+      fmt = 'best[height<=720][ext=mp4][vcodec^=avc1][acodec!=none][filesize<48M]/bestvideo[height<=720][vcodec^=avc1][filesize<44M]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio/best[height<=720][acodec!=none]/bestvideo[height<=720]+bestaudio/best';
     } else {
       const h = parseInt(mode, 10) || 720;
-      fmt = `best[height<=${h}][ext=mp4][vcodec^=avc1][filesize<48M]/bestvideo[height<=${h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`;
+      fmt = `best[height<=${h}][ext=mp4][vcodec^=avc1][acodec!=none][filesize<48M]/bestvideo[height<=${h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${h}][vcodec^=avc1]+bestaudio/bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`;
     }
 
     await runProcess(YTDLP, [
@@ -593,7 +609,6 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
       '--ffmpeg-location', FFMPEG,
       '-f', fmt,
       '--merge-output-format', 'mp4',
-      '--postprocessor-args', 'Merger+ffmpeg:-movflags +faststart',
       '-o', `${rawBase}.%(ext)s`,
       item.url,
     ]);
