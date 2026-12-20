@@ -68,6 +68,7 @@ function getYtDlpCommonArgs() {
     '--socket-timeout', '15',
     '--extractor-retries', '2',
     '--js-runtimes', 'node',
+    '--remote-components', 'ejs:github',
   ];
   if (fs.existsSync(COOKIES_PATH) && fs.statSync(COOKIES_PATH).size > 20) {
     args.push('--cookies', COOKIES_PATH);
