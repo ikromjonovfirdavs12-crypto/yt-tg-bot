@@ -59,19 +59,20 @@ if (process.env.YT_COOKIES_B64 && process.env.YT_COOKIES_B64.trim()) {
   console.log('🍪 Загружены YouTube cookies из YT_COOKIES');
 }
 
-function getYtDlpCommonArgs() {
+function getYtDlpCommonArgs(platform = 'other') {
   const args = [
     '--no-playlist',
     '--no-warnings',
     '--no-write-subs',
-    '--concurrent-fragments', '4',
+    '--concurrent-fragments', '6',
     '--socket-timeout', '15',
     '--extractor-retries', '2',
-    '--js-runtimes', 'node',
-    '--remote-components', 'ejs:github',
   ];
-  if (fs.existsSync(COOKIES_PATH) && fs.statSync(COOKIES_PATH).size > 20) {
-    args.push('--cookies', COOKIES_PATH);
+  if (platform === 'youtube') {
+    args.push('--js-runtimes', 'node', '--remote-components', 'ejs:github');
+    if (fs.existsSync(COOKIES_PATH) && fs.statSync(COOKIES_PATH).size > 20) {
+      args.push('--cookies', COOKIES_PATH);
+    }
   }
   return args;
 }
@@ -80,9 +81,7 @@ function formatYtError(errMsg) {
   if (/Sign in to confirm you.*not a bot|cookies/i.test(errMsg)) {
     return (
       '🔐 YouTube требует авторизацию для серверного IP облака.\n\n' +
-      'Владельцу бота нужно один раз загрузить файл cookies.txt от YouTube:\n' +
-      '1) Войдите как владелец: /owner <код>\n' +
-      '2) Отправьте файл cookies.txt прямо в этот чат (или задайте переменную YT_COOKIES_B64 в Render).'
+      'Владельцу нужно обновить cookies.txt (отправь файл cookies.txt прямо в этот чат).'
     );
   }
   return errMsg.slice(0, 350);
@@ -218,7 +217,7 @@ async function sendVipInvoice(chatId) {
   return tgCall('sendInvoice', {
     chat_id: chatId,
     title: '♾️ Безлимит навсегда',
-    description: `Снимает лимит ${FREE_LIMIT} видео в @freedownoald_bot — скачивайте любые видео и MP3 с YouTube без ограничений!`,
+    description: `Снимает лимит ${FREE_LIMIT} скачиваний в @freedownoald_bot — качайте видео и MP3 из TikTok, Pinterest, VK, SoundCloud, Reddit, Rutube и др. без ограничений!`,
     payload: `vip_unlimited_${chatId}_${Date.now()}`,
     provider_token: '',
     currency: 'XTR',
@@ -361,10 +360,36 @@ function runProcess(bin, args, timeoutMs = 10 * 60 * 1000) {
   });
 }
 
-function extractYouTubeUrl(text) {
+const SUPPORTED_PLATFORMS = [
+  { platform: 'youtube', label: 'YouTube', icon: '▶️', re: /https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com\/(?:watch\?[^\s]+|shorts\/[^\s]+|live\/[^\s]+)|youtu\.be\/[^\s]+)/i },
+  { platform: 'tiktok', label: 'TikTok', icon: '🎵', re: /https?:\/\/(?:www\.|m\.|vm\.|vt\.)?tiktok\.com\/[^\s]+/i },
+  { platform: 'pinterest', label: 'Pinterest', icon: '📌', re: /https?:\/\/(?:(?:www\.|[a-z]{2}\.)?pinterest\.(?:com|ru)\/[^\s]+|pin\.it\/[^\s]+)/i },
+  { platform: 'vk', label: 'VK Видео', icon: '💙', re: /https?:\/\/(?:www\.|m\.)?(?:vk\.com|vkvideo\.ru|vk\.ru)\/[^\s]+/i },
+  { platform: 'soundcloud', label: 'SoundCloud', icon: '🟠', re: /https?:\/\/(?:www\.|m\.|on\.)?soundcloud\.com\/[^\s]+/i },
+  { platform: 'reddit', label: 'Reddit', icon: '👽', re: /https?:\/\/(?:www\.|old\.|m\.)?(?:reddit\.com|v\.redd\.it|redd\.it)\/[^\s]+/i },
+  { platform: 'rutube', label: 'Rutube', icon: '📺', re: /https?:\/\/(?:www\.)?rutube\.ru\/[^\s]+/i },
+  { platform: 'vimeo', label: 'Vimeo', icon: '🎬', re: /https?:\/\/(?:www\.|player\.)?vimeo\.com\/[^\s]+/i },
+  { platform: 'twitch', label: 'Twitch', icon: '🟣', re: /https?:\/\/(?:www\.|m\.|clips\.)?twitch\.tv\/[^\s]+/i },
+  { platform: 'twitter', label: 'X / Twitter', icon: '🐦', re: /https?:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/[^\s]+/i },
+  { platform: 'dailymotion', label: 'Dailymotion', icon: '🎥', re: /https?:\/\/(?:www\.)?(?:dailymotion\.com|dai\.ly)\/[^\s]+/i },
+  { platform: 'likee', label: 'Likee', icon: '✨', re: /https?:\/\/(?:www\.|l\.)?likee\.video\/[^\s]+/i },
+  { platform: 'ok', label: 'OK.ru', icon: '🟠', re: /https?:\/\/(?:www\.|m\.)?ok\.ru\/[^\s]+/i },
+];
+
+function extractSupportedUrl(text) {
   if (!text) return null;
-  const m = text.match(/https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com\/(?:watch\?[^\s]+|shorts\/[^\s]+|live\/[^\s]+)|youtu\.be\/[^\s]+)/i);
-  return m ? m[0].replace(/[),.;!?]+$/, '') : null;
+  for (const p of SUPPORTED_PLATFORMS) {
+    const m = text.match(p.re);
+    if (m) {
+      return {
+        url: m[0].replace(/[),.;!?]+$/, ''),
+        platform: p.platform,
+        label: p.label,
+        icon: p.icon,
+      };
+    }
+  }
+  return null;
 }
 
 function formatDuration(sec) {
@@ -493,44 +518,61 @@ function storeUrl(info) {
   return key;
 }
 
-// Ultra-fast metadata lookup via YouTube oEmbed (~150ms instead of 8-10s yt-dlp!)
-async function fetchVideoInfo(url) {
-  try {
-    const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`, {
-      signal: AbortSignal.timeout(4000),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      return {
-        url,
-        title: data.title || 'YouTube Video',
-        uploader: data.author_name || 'YouTube',
-        duration: 0,
-      };
-    }
-  } catch {}
-  // Fallback to yt-dlp only if oEmbed unavailable
-  const { stdout } = await runProcess(YTDLP, [
-    '--dump-single-json',
-    ...getYtDlpCommonArgs(),
-    url,
-  ], 45_000);
-  const data = JSON.parse(stdout);
+// Ultra-fast metadata lookup (~150ms oEmbed, instant fallback — NEVER blocks on slow yt-dlp before buttons!)
+async function fetchVideoInfo(detected) {
+  const { url, platform, label, icon } = detected;
+  const oembedEndpoints = {
+    youtube: `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`,
+    tiktok: `https://www.tiktok.com/oembed?url=${encodeURIComponent(url)}`,
+    soundcloud: `https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(url)}`,
+    vimeo: `https://vimeo.com/api/oembed.json?url=${encodeURIComponent(url)}`,
+  };
+  const endpoint = oembedEndpoints[platform];
+  if (endpoint) {
+    try {
+      const res = await fetch(endpoint, { signal: AbortSignal.timeout(1800) });
+      if (res.ok) {
+        const data = await res.json();
+        return {
+          url,
+          platform,
+          label,
+          icon,
+          title: (data.title || `${label} видео`).slice(0, 140),
+          uploader: data.author_name || label,
+          duration: 0,
+        };
+      }
+    } catch {}
+  }
   return {
     url,
-    title: data.title || 'YouTube Video',
-    uploader: data.uploader || data.channel || '',
-    duration: data.duration || 0,
+    platform,
+    label,
+    icon,
+    title: `${label} видео`,
+    uploader: label,
+    duration: 0,
   };
 }
 
 async function handleDownload(chatId, userId, messageId, item, mode) {
+  // Enforce owner-only YouTube restriction
+  if (item.platform === 'youtube' && !isAdmin(userId)) {
+    await editText(
+      chatId,
+      messageId,
+      '🔒 Скачивание с YouTube доступно только владельцу бота.\n\nПришли ссылку из TikTok, Pinterest, VK, SoundCloud, Reddit, Rutube, Twitch, Vimeo или X!'
+    );
+    return;
+  }
+
   // Check 5-video free limit (Admin & VIP are unlimited!)
   if (getDownloadsLeft(userId) <= 0) {
     await editText(
       chatId,
       messageId,
-      `🔒 Бесплатный лимит (${FREE_LIMIT} видео) исчерпан!\n\nЧтобы качать видео и MP3 с YouTube без ограничений навсегда, откройте ♾️ Безлимит за ${VIP_PRICE_STARS} ⭐ (Telegram Stars).`,
+      `🔒 Бесплатный лимит (${FREE_LIMIT} скачиваний) исчерпан!\n\nЧтобы качать видео и MP3 без ограничений навсегда, откройте ♾️ Безлимит за ${VIP_PRICE_STARS} ⭐ (Telegram Stars).`,
       {
         reply_markup: {
           inline_keyboard: [
@@ -554,6 +596,7 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
   const finalAudio = path.join(DOWNLOADS_DIR, `tg_${jobId}.mp3`);
   const thumbPath = path.join(DOWNLOADS_DIR, `thumb_${jobId}.jpg`);
   const toClean = [finalVideo, finalAudio, thumbPath];
+  const platform = item.platform || 'other';
 
   try {
     await sendAction(chatId, mode === 'mp3' ? 'upload_voice' : 'upload_video');
@@ -561,7 +604,7 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
     if (mode === 'mp3') {
       await editText(chatId, messageId, `🎵 Скачиваю аудио...\n${item.title}`);
       await runProcess(YTDLP, [
-        ...getYtDlpCommonArgs(),
+        ...getYtDlpCommonArgs(platform),
         '--ffmpeg-location', FFMPEG,
         '-x', '--audio-format', 'mp3', '--audio-quality', '192K',
         '-o', `${rawBase}.%(ext)s`,
@@ -592,21 +635,21 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
       return;
     }
 
-    // Video mode: auto (fast 720p H.264 MP4 — zero re-encode!) | 1080 | 720 | 480 | 360
-    const label = mode === 'auto' ? '⚡ быстро 720p' : `${mode}p`;
+    // Video mode: auto (fastest native H.264 MP4 — zero re-encode!) | 1080 | 720 | 480 | 360
+    const label = mode === 'auto' ? '⚡ быстро' : `${mode}p`;
     await editText(chatId, messageId, `⬇️ Скачиваю видео (${label})...\n${item.title}`);
 
     let fmt;
     if (mode === 'auto') {
-      // Strictly require BOTH video + audio; prefer native H.264 (avc1) + AAC <= 720p for instant speed!
-      fmt = 'best[height<=720][ext=mp4][vcodec^=avc1][acodec!=none][filesize<48M]/bestvideo[height<=720][vcodec^=avc1][filesize<44M]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio/best[height<=720][acodec!=none]/bestvideo[height<=720]+bestaudio/best';
+      // Strictly require BOTH video + audio; prefer already-muxed H.264 MP4 <48M for zero re-encode speed!
+      fmt = 'best[ext=mp4][vcodec^=avc1][acodec!=none][filesize<48M]/best[height<=720][ext=mp4][acodec!=none][filesize<48M]/bestvideo[height<=720][vcodec^=avc1][filesize<44M]+bestaudio[ext=m4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio/best[height<=720][acodec!=none]/bestvideo[height<=720]+bestaudio/best';
     } else {
       const h = parseInt(mode, 10) || 720;
       fmt = `best[height<=${h}][ext=mp4][vcodec^=avc1][acodec!=none][filesize<48M]/bestvideo[height<=${h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${h}][vcodec^=avc1]+bestaudio/bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`;
     }
 
     await runProcess(YTDLP, [
-      ...getYtDlpCommonArgs(),
+      ...getYtDlpCommonArgs(platform),
       '--ffmpeg-location', FFMPEG,
       '-f', fmt,
       '--merge-output-format', 'mp4',
@@ -794,15 +837,30 @@ async function handleUpdate(upd) {
       return;
     }
 
-    if (text === '/start' || text === '/help') {
+    if (text === '/start' || text.startsWith('/start ') || text === '/help') {
       const left = getDownloadsLeft(userId);
       const statusLine = isAdmin(userId)
-        ? '🛡 Статус: Владелец (♾️ бесплатно)'
+        ? '🛡 Статус: Владелец (♾️ бесплатно + доступ к YouTube)'
         : left === Infinity
           ? '👑 Статус: VIP (♾️ безлимит)'
           : `🎁 Бесплатных скачиваний: ${left}/${FREE_LIMIT} (далее ♾️ безлимит — ${VIP_PRICE_STARS} ⭐)`;
-      const welcome =
-        `👋 Привет! Скинь мне любую ссылку на YouTube (обычное видео или Shorts) — я скачаю и пришлю его прямо сюда как обычное видео MP4.\n\n${statusLine}\n\nПример:\nhttps://www.youtube.com/shorts/jo6JfpOIryk`;
+
+      const welcome = [
+        '⚡ Привет! Я быстро скачиваю видео (MP4 со звуком) и музыку (MP3) с популярных сайтов!',
+        '',
+        '🌐 Поддерживаемые сайты:',
+        '• 🎵 TikTok (без водяного знака)',
+        '• 📌 Pinterest',
+        '• 💙 VK Видео и клипы',
+        '• 🟠 SoundCloud (MP3)',
+        '• 👽 Reddit • 📺 Rutube • 🟣 Twitch • 🎬 Vimeo • 🐦 X / Twitter • OK.ru',
+        isAdmin(userId) ? '• ▶️ YouTube (только для владельца)' : '',
+        '',
+        statusLine,
+        '',
+        '👇 Просто скинь мне ссылку на видео или трек!',
+      ].filter(Boolean).join('\n');
+
       if (fs.existsSync(AVATAR_PATH)) {
         await sendPhotoFile(chatId, AVATAR_PATH, welcome);
       } else {
@@ -813,16 +871,31 @@ async function handleUpdate(upd) {
 
     if (text === '/avatar') {
       if (fs.existsSync(AVATAR_PATH)) {
-        await sendPhotoFile(chatId, AVATAR_PATH, '🖼 Аватарка бота — перешлите её в @BotFather после команды /setuserpic');
+        await sendPhotoFile(chatId, AVATAR_PATH, '🖼 Аватарка бота');
       } else {
         await sendText(chatId, 'Файл bot_avatar.png не найден.');
       }
       return;
     }
 
-    const url = extractYouTubeUrl(text);
-    if (!url) {
-      await sendText(chatId, '🔗 Пришлите ссылку на видео с YouTube (youtube.com или youtu.be).');
+    const detected = extractSupportedUrl(text);
+    if (!detected) {
+      await sendText(
+        chatId,
+        '🔗 Пришлите ссылку на видео или музыку:\nTikTok, Pinterest, VK, SoundCloud, Reddit, Rutube, Twitch, Vimeo, X / Twitter или OK.ru.'
+      );
+      return;
+    }
+
+    // YouTube is strictly OWNER-ONLY!
+    if (detected.platform === 'youtube' && !isAdmin(userId)) {
+      await sendText(
+        chatId,
+        '🔒 Скачивание с YouTube доступно только владельцу бота.\n\n' +
+        '⚡ Зато я быстро скачиваю видео и MP3 из:\n' +
+        'TikTok, Pinterest, VK, SoundCloud, Reddit, Rutube, Twitch, Vimeo, X и др.\n\n' +
+        '👇 Просто пришли ссылку с любого из этих сайтов!'
+      );
       return;
     }
 
@@ -841,36 +914,42 @@ async function handleUpdate(upd) {
       return;
     }
 
-    const statusMsg = await sendText(chatId, '🔎 Получаю информацию о видео...');
     try {
-      const info = await fetchVideoInfo(url);
+      const info = await fetchVideoInfo(detected);
       const key = storeUrl(info);
       const durPart = info.duration ? ` | ⏱ ${formatDuration(info.duration)}` : '';
 
-      await editText(
+      let keyboard;
+      if (detected.platform === 'soundcloud') {
+        keyboard = [[{ text: '🎵 Скачать MP3 (быстро)', callback_data: `dl:${key}:mp3` }]];
+      } else if (['tiktok', 'pinterest', 'reddit', 'twitter', 'likee'].includes(detected.platform)) {
+        keyboard = [
+          [{ text: '⚡ Скачать видео (быстро)', callback_data: `dl:${key}:auto` }],
+          [{ text: '🎵 Только звук (MP3)', callback_data: `dl:${key}:mp3` }],
+        ];
+      } else {
+        keyboard = [
+          [{ text: '⚡ Скачать быстро (Авто 720p)', callback_data: `dl:${key}:auto` }],
+          [
+            { text: '🔥 1080p', callback_data: `dl:${key}:1080` },
+            { text: '🎬 720p', callback_data: `dl:${key}:720` },
+            { text: '📱 480p', callback_data: `dl:${key}:480` },
+          ],
+          [
+            { text: '📱 360p (для длинных)', callback_data: `dl:${key}:360` },
+            { text: '🎵 Только аудио MP3', callback_data: `dl:${key}:mp3` },
+          ],
+        ];
+      }
+
+      await sendText(
         chatId,
-        statusMsg.message_id,
-        `🎬 ${info.title}\n👤 ${info.uploader || 'YouTube'}${durPart}\n\nВыберите формат:`,
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: '⚡ Скачать быстро (Авто 720p)', callback_data: `dl:${key}:auto` }],
-              [
-                { text: '🔥 1080p', callback_data: `dl:${key}:1080` },
-                { text: '🎬 720p', callback_data: `dl:${key}:720` },
-                { text: '📱 480p', callback_data: `dl:${key}:480` },
-              ],
-              [
-                { text: '📱 360p (для длинных)', callback_data: `dl:${key}:360` },
-                { text: '🎵 Только аудио MP3', callback_data: `dl:${key}:mp3` },
-              ],
-            ],
-          },
-        }
+        `${info.icon} ${info.title}\n👤 ${info.uploader}${durPart}\n\nВыберите формат:`,
+        { reply_markup: { inline_keyboard: keyboard } }
       );
     } catch (err) {
       console.error('[Info error]', err.message);
-      await editText(chatId, statusMsg.message_id, `❌ Не удалось открыть ссылку:\n${formatYtError(err.message)}`);
+      await sendText(chatId, `❌ Не удалось открыть ссылку:\n${formatYtError(err.message)}`);
     }
     return;
   }
@@ -908,17 +987,10 @@ async function handleUpdate(upd) {
 const WEBHOOK_SECRET = crypto.createHash('sha256').update(`wh:${BOT_TOKEN}`).digest('hex').slice(0, 32);
 const PUBLIC_URL = (process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL || '').replace(/\/+$/, '');
 
-async function main() {
-  const me = await tgCall('getMe');
-  console.log('==============================================');
-  console.log(`✅ Бот запущен: @${me.username} (${me.first_name})`);
-  console.log(`   yt-dlp : ${YTDLP}`);
-  console.log(`   ffmpeg : ${FFMPEG}`);
-  console.log(`   Режим  : ${PUBLIC_URL ? 'CLOUD WEBHOOK + KEEP-ALIVE 24/7' : 'LOCAL POLLING'}`);
-  console.log(`   Хранить файлы на диске: ${KEEP_FILES ? 'ДА (downloads/)' : 'НЕТ (автоочистка)'}`);
-  console.log('==============================================');
+const ENABLE_KEEP_ALIVE = (process.env.ENABLE_KEEP_ALIVE || 'true').toLowerCase() === 'true';
 
-  // CLOUD MODE: HTTP server + Telegram Webhook (auto-wakes on any message!) + 10-min keep-alive ping
+async function main() {
+  // Bind HTTP port IMMEDIATELY (~20ms) before any Telegram API calls so cold wake-ups never return 502!
   if (PUBLIC_URL || process.env.PORT) {
     const port = Number(process.env.PORT || 10000);
     const server = http.createServer((req, res) => {
@@ -932,7 +1004,6 @@ async function main() {
         let body = '';
         req.on('data', (chunk) => { body += chunk; });
         req.on('end', () => {
-          // Immediately ACK 200 OK to Telegram so long video downloads never time out!
           res.writeHead(200, { 'Content-Type': 'text/plain' });
           res.end('OK');
           try {
@@ -946,22 +1017,31 @@ async function main() {
       }
 
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('OK - YouTube Telegram Bot is running 24/7');
+      res.end('OK - Fast Multi-Site Video Downloader Bot is running 24/7');
     });
 
     await new Promise((resolve) => server.listen(port, '0.0.0.0', resolve));
-    console.log(`🌐 HTTP/Webhook server listening on port ${port}`);
+    console.log(`🌐 HTTP/Webhook server listening on port ${port} (instant bind)`);
 
-    if (PUBLIC_URL) {
-      const webhookUrl = `${PUBLIC_URL}/tg-webhook`;
-      await tgCall('setWebhook', {
-        url: webhookUrl,
-        secret_token: WEBHOOK_SECRET,
-        allowed_updates: ['message', 'callback_query', 'pre_checkout_query'],
-      });
-      console.log(`🔗 Telegram Webhook активен: ${webhookUrl}`);
+    (async () => {
+      try {
+        const me = await tgCall('getMe');
+        console.log(`✅ Бот запущен: @${me.username} (${me.first_name}) | yt-dlp=${YTDLP} | ffmpeg=${FFMPEG}`);
+        if (PUBLIC_URL) {
+          const webhookUrl = `${PUBLIC_URL}/tg-webhook`;
+          await tgCall('setWebhook', {
+            url: webhookUrl,
+            secret_token: WEBHOOK_SECRET,
+            allowed_updates: ['message', 'callback_query', 'pre_checkout_query'],
+          });
+          console.log(`🔗 Telegram Webhook активен: ${webhookUrl}`);
+        }
+      } catch (e) {
+        console.error('[Init warn]', e.message);
+      }
+    })();
 
-      // Keep-alive self-ping every 10 minutes to prevent 15-min cold sleep
+    if (PUBLIC_URL && ENABLE_KEEP_ALIVE) {
       const pingUrl = `${PUBLIC_URL}/health`;
       setInterval(async () => {
         try {
@@ -972,11 +1052,13 @@ async function main() {
         }
       }, 10 * 60 * 1000);
       console.log(`💓 Авто-пинг запущен (каждые 10 мин -> ${pingUrl})`);
-      return;
     }
+    return;
   }
 
   // LOCAL MODE: delete webhook & run long polling
+  const me = await tgCall('getMe');
+  console.log(`✅ Бот запущен локально: @${me.username} (${me.first_name})`);
   await tgCall('deleteWebhook', { drop_pending_updates: false });
   let offset = 0;
   while (true) {
