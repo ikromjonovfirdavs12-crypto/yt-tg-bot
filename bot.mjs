@@ -282,6 +282,14 @@ function formatStatsText() {
 
 const PACK10_PRICE_STARS = 10;
 const PACK10_BONUS = 10;
+const NY_PROMO_END_MS = new Date('2027-01-08T00:00:00+05:00').getTime();
+function isNewYearPromo() { return Date.now() < NY_PROMO_END_MS; }
+function getVipPrice() { return isNewYearPromo() ? 25 : VIP_PRICE_STARS; }
+function getVipBtnText() {
+  return isNewYearPromo()
+    ? `🎄 Безлимит к НГ — 25 ⭐ (вместо ${VIP_PRICE_STARS} ⭐)`
+    : `⭐ Купить безлимит — ${VIP_PRICE_STARS} ⭐`;
+}
 
 async function sendPack10Invoice(chatId) {
   return tgCall('sendInvoice', {
@@ -296,14 +304,16 @@ async function sendPack10Invoice(chatId) {
 }
 
 async function sendVipInvoice(chatId) {
+  const price = getVipPrice();
+  const promoTag = isNewYearPromo() ? '🎄 Новогодняя скидка -50%! ' : '';
   return tgCall('sendInvoice', {
     chat_id: chatId,
-    title: '♾️ Безлимит навсегда',
-    description: `Снимает лимит ${FREE_LIMIT} скачиваний в @freedownoald_bot — качайте видео и MP3 из TikTok, Pinterest, VK, SoundCloud, Reddit, Rutube и др. без ограничений!`,
+    title: isNewYearPromo() ? '🎄 Новогодний Безлимит навсегда' : '♾️ Безлимит навсегда',
+    description: `${promoTag}Снимает лимит ${FREE_LIMIT} скачиваний в @freedownoald_bot — качайте видео и MP3 из TikTok, Pinterest, VK, SoundCloud, Reddit, Rutube и др. без ограничений!`,
     payload: `vip_unlimited_${chatId}_${Date.now()}`,
     provider_token: '',
     currency: 'XTR',
-    prices: [{ label: 'Безлимит навсегда', amount: VIP_PRICE_STARS }],
+    prices: [{ label: 'Безлимит навсегда', amount: price }],
   });
 }
 
@@ -661,7 +671,7 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
         reply_markup: {
           inline_keyboard: [
             [{ text: `⚡ +${PACK10_BONUS} скачиваний — ${PACK10_PRICE_STARS} ⭐`, callback_data: 'buy_pack10' }],
-            [{ text: `⭐ Купить безлимит — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
+            [{ text: getVipBtnText(), callback_data: 'buy_vip' }],
             [{ text: `🎁 Пригласить друга (+${REF_BONUS} бесплатно)`, callback_data: 'ref_menu' }],
           ],
         },
@@ -932,7 +942,7 @@ async function handleUpdate(upd) {
         reply_markup: {
           inline_keyboard: [
             [{ text: `⚡ +${PACK10_BONUS} скачиваний — ${PACK10_PRICE_STARS} ⭐`, callback_data: 'buy_pack10' }],
-            [{ text: `👑 ♾️ Безлимит навсегда — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
+            [{ text: getVipBtnText(), callback_data: 'buy_vip' }],
           ],
         },
       });
@@ -966,7 +976,7 @@ async function handleUpdate(upd) {
         ? '🛡 Статус: Владелец (♾️ бесплатно + доступ к YouTube)'
         : left === Infinity
           ? '👑 Статус: VIP (♾️ безлимит)'
-          : `🎁 Бесплатных скачиваний: ${left} (пригласи друга = +${REF_BONUS}, VIP = ${VIP_PRICE_STARS} ⭐)`;
+          : `🎁 Бесплатных скачиваний: ${left} (пригласи друга = +${REF_BONUS}, ${isNewYearPromo() ? '🎄 VIP к НГ = 25 ⭐ вместо 50 ⭐' : `VIP = ${VIP_PRICE_STARS} ⭐`})`;
 
       const welcome = [
         '⚡ Привет! Я быстро скачиваю видео (MP4 со звуком) и музыку (MP3) с популярных сайтов!',
@@ -1041,7 +1051,7 @@ async function handleUpdate(upd) {
           reply_markup: {
             inline_keyboard: [
               [{ text: `⚡ +${PACK10_BONUS} скачиваний — ${PACK10_PRICE_STARS} ⭐`, callback_data: 'buy_pack10' }],
-            [{ text: `⭐ Купить безлимит — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
+            [{ text: getVipBtnText(), callback_data: 'buy_vip' }],
               [{ text: `🎁 Пригласить друга (+${REF_BONUS} бесплатно)`, callback_data: 'ref_menu' }],
             ],
           },
