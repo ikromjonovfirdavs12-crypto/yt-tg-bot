@@ -280,6 +280,21 @@ function formatStatsText() {
   ].filter(Boolean).join('\n');
 }
 
+const PACK10_PRICE_STARS = 10;
+const PACK10_BONUS = 10;
+
+async function sendPack10Invoice(chatId) {
+  return tgCall('sendInvoice', {
+    chat_id: chatId,
+    title: `⚡ +${PACK10_BONUS} скачиваний`,
+    description: `Добавляет +${PACK10_BONUS} дополнительных скачиваний видео и MP3 в @freedownoald_bot!`,
+    payload: `pack10_dl_${chatId}_${Date.now()}`,
+    provider_token: '',
+    currency: 'XTR',
+    prices: [{ label: `+${PACK10_BONUS} скачиваний`, amount: PACK10_PRICE_STARS }],
+  });
+}
+
 async function sendVipInvoice(chatId) {
   return tgCall('sendInvoice', {
     chat_id: chatId,
@@ -645,6 +660,7 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
       {
         reply_markup: {
           inline_keyboard: [
+            [{ text: `⚡ +${PACK10_BONUS} скачиваний — ${PACK10_PRICE_STARS} ⭐`, callback_data: 'buy_pack10' }],
             [{ text: `⭐ Купить безлимит — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
             [{ text: `🎁 Пригласить друга (+${REF_BONUS} бесплатно)`, callback_data: 'ref_menu' }],
           ],
@@ -795,11 +811,25 @@ async function handleUpdate(upd) {
     const msg = upd.message;
     const sp = msg.successful_payment;
     trackUser(msg.from);
+    if ((sp.invoice_payload || '').startsWith('pack10_')) {
+      const id = String(msg.from.id);
+      if (stats.users[id]) {
+        stats.users[id].bonus = (stats.users[id].bonus || 0) + PACK10_BONUS;
+      }
+      stats.total_stars = (stats.total_stars || 0) + (sp.total_amount || PACK10_PRICE_STARS);
+      saveStats();
+      console.log(`[PACK10 PAID] User ${msg.from.id} paid ${sp.total_amount} ${sp.currency}`);
+      await sendText(
+        msg.chat.id,
+        `🎉 Оплата ${sp.total_amount} ⭐ прошла успешно!\n\n⚡ Вам начислено +${PACK10_BONUS} скачиваний (доступно: ${getDownloadsLeft(msg.from.id)}). Присылайте ссылку!`
+      );
+      return;
+    }
     grantVip(msg.from.id, sp.telegram_payment_charge_id, sp.total_amount || VIP_PRICE_STARS);
     console.log(`[VIP PAID] User ${msg.from.id} (@${msg.from.username || ''}) paid ${sp.total_amount} ${sp.currency}`);
     await sendText(
       msg.chat.id,
-      `🎉 Оплата ${sp.total_amount} ⭐ прошла успешно!\n\n👑 Вам открыт ♾️ БЕЗЛИМИТ навсегда. Просто отправляйте любые ссылки с YouTube и скачивайте без ограничений!`
+      `🎉 Оплата ${sp.total_amount} ⭐ прошла успешно!\n\n👑 Вам открыт ♾️ БЕЗЛИМИТ навсегда. Просто отправляйте любые ссылки и скачивайте без ограничений!`
     );
     return;
   }
@@ -898,7 +928,14 @@ async function handleUpdate(upd) {
         await sendText(chatId, isAdmin(userId) ? '🛡 Вы владелец бота — у вас ♾️ бесплатный безлимит навсегда!' : '👑 У вас уже активен ♾️ БЕЗЛИМИТ навсегда!');
         return;
       }
-      await sendVipInvoice(chatId);
+      await sendText(chatId, '⭐ Выберите подходящий пакет:', {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: `⚡ +${PACK10_BONUS} скачиваний — ${PACK10_PRICE_STARS} ⭐`, callback_data: 'buy_pack10' }],
+            [{ text: `👑 ♾️ Безлимит навсегда — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
+          ],
+        },
+      });
       return;
     }
 
@@ -1003,7 +1040,8 @@ async function handleUpdate(upd) {
         {
           reply_markup: {
             inline_keyboard: [
-              [{ text: `⭐ Купить безлимит — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
+              [{ text: `⚡ +${PACK10_BONUS} скачиваний — ${PACK10_PRICE_STARS} ⭐`, callback_data: 'buy_pack10' }],
+            [{ text: `⭐ Купить безлимит — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
               [{ text: `🎁 Пригласить друга (+${REF_BONUS} бесплатно)`, callback_data: 'ref_menu' }],
             ],
           },
@@ -1069,6 +1107,15 @@ async function handleUpdate(upd) {
       await sendText(cq.message.chat.id, '🤖 Другие наши полезные боты — попробуй бесплатно:', {
         reply_markup: buildOtherBotsKeyboard(),
       });
+      return;
+    }
+
+    if (data === 'buy_pack10') {
+      if (isVip(cq.from.id)) {
+        await sendText(cq.message.chat.id, '👑 У вас уже открыт ♾️ БЕЗЛИМИТ!');
+      } else {
+        await sendPack10Invoice(cq.message.chat.id);
+      }
       return;
     }
 
