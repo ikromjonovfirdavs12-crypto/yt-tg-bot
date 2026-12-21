@@ -562,7 +562,8 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
     await editText(
       chatId,
       messageId,
-      '🔒 Скачивание с YouTube доступно только владельцу бота.\n\nПришли ссылку из TikTok, Pinterest, VK, SoundCloud, Reddit, Rutube, Twitch, Vimeo или X!'
+      '🙏 Простите, но мы скоро добавим скачивание из YouTube!\n\n' +
+      '⚡ Пока я быстро скачиваю видео и MP3 из TikTok, Pinterest, VK, SoundCloud, Reddit, Rutube, Twitch, Vimeo, X и др. — просто пришлите ссылку!'
     );
     return;
   }
@@ -891,10 +892,14 @@ async function handleUpdate(upd) {
     if (detected.platform === 'youtube' && !isAdmin(userId)) {
       await sendText(
         chatId,
-        '🔒 Скачивание с YouTube доступно только владельцу бота.\n\n' +
-        '⚡ Зато я быстро скачиваю видео и MP3 из:\n' +
-        'TikTok, Pinterest, VK, SoundCloud, Reddit, Rutube, Twitch, Vimeo, X и др.\n\n' +
-        '👇 Просто пришли ссылку с любого из этих сайтов!'
+        '🙏 Простите, но мы скоро добавим скачивание из YouTube!\n\n' +
+        '⚡ Пока я быстро скачиваю видео и MP3 из:\n' +
+        '• 🎵 TikTok (без водяного знака)\n' +
+        '• 📌 Pinterest\n' +
+        '• 💙 VK Видео и клипы\n' +
+        '• 🟠 SoundCloud (MP3)\n' +
+        '• 👽 Reddit, 📺 Rutube, 🟣 Twitch, 🎬 Vimeo, 🐦 X и др.\n\n' +
+        '👇 Просто пришлите ссылку с любого из этих сайтов!'
       );
       return;
     }
