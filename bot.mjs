@@ -121,10 +121,55 @@ function isVip(userId) {
   return Boolean(u && u.is_vip);
 }
 
+const ALL_BOTS = [
+  { u: 'freedownoald_bot', t: '⚡ Скачать видео и MP3 (TikTok/VK/Pinterest)' },
+  { u: 'mysticker_bg_bot', t: '😎 Стикеры и удаление фона (ИИ)' },
+  { u: 'ask_anonim_msg_bot', t: '🎭 Анонимные вопросы от друзей' },
+  { u: 'slowed_circle_bot', t: '🎵 Slowed + Reverb, 8D и кружки' },
+  { u: 'voice_tts_pro_bot', t: '🎙 Живая озвучка текста (как человек)' },
+  { u: 'guard_chat_mod_bot', t: '🛡 Модератор и защита групп' },
+];
+const REF_BONUS = 3;
+let BOT_USERNAME = 'freedownoald_bot';
+
+function buildOtherBotsKeyboard() {
+  return {
+    inline_keyboard: ALL_BOTS
+      .filter((b) => b.u.toLowerCase() !== BOT_USERNAME.toLowerCase())
+      .map((b) => [{ text: b.t, url: `https://t.me/${b.u}` }]),
+  };
+}
+
+function getRefLink(userId) {
+  return `https://t.me/${BOT_USERNAME}?start=ref_${userId}`;
+}
+
+function getRefShareUrl(userId) {
+  const txt = '⚡ Быстрый бот качает видео и MP3 из TikTok, Pinterest, VK, SoundCloud и др. без водяного знака! Попробуй 👇';
+  return `https://t.me/share/url?url=${encodeURIComponent(getRefLink(userId))}&text=${encodeURIComponent(txt)}`;
+}
+
+async function sendRefCard(chatId, userId) {
+  const u = stats.users[String(userId)] || {};
+  await sendText(
+    chatId,
+    `🎁 Пригласи друга и получи +${REF_BONUS} бесплатных скачиваний!\n\n` +
+    `🔗 Твоя реферальная ссылка:\n${getRefLink(userId)}\n\n` +
+    `👥 Приглашено друзей: ${u.referrals || 0} (бонус: +${u.bonus || 0} скачиваний)\n` +
+    `Как только друг перейдёт и нажмёт Start — бонус начислится автоматически!`,
+    {
+      disable_web_page_preview: true,
+      reply_markup: {
+        inline_keyboard: [[{ text: '📤 Отправить другу', url: getRefShareUrl(userId) }]],
+      },
+    }
+  );
+}
+
 function getDownloadsLeft(userId) {
   if (isVip(userId)) return Infinity;
-  const used = stats.users[String(userId)]?.downloads || 0;
-  return Math.max(0, FREE_LIMIT - used);
+  const u = stats.users[String(userId)];
+  return Math.max(0, FREE_LIMIT + (u?.bonus || 0) - (u?.downloads || 0));
 }
 
 function saveStats() {
@@ -140,10 +185,11 @@ function todayKey() {
 }
 
 function trackUser(from) {
-  if (!from || !from.id) return;
+  if (!from || !from.id) return false;
   const id = String(from.id);
   const now = new Date().toISOString();
   const prev = stats.users[id];
+  const isNew = !prev;
   stats.users[id] = {
     id,
     username: from.username || prev?.username || '',
@@ -151,11 +197,32 @@ function trackUser(from) {
     first_seen: prev?.first_seen || now,
     last_seen: now,
     downloads: prev?.downloads || 0,
+    bonus: prev?.bonus || 0,
+    referrals: prev?.referrals || 0,
+    referred_by: prev?.referred_by || null,
     is_vip: Boolean(prev?.is_vip),
     vip_since: prev?.vip_since || null,
     charge_id: prev?.charge_id || null,
   };
   saveStats();
+  return isNew;
+}
+
+async function applyReferralIfNew(newUserId, referrerId, isNew) {
+  const uid = String(newUserId);
+  const rid = String(referrerId || '').replace(/\D/g, '');
+  if (!isNew || !rid || rid === uid) return;
+  if (!stats.users[rid]) {
+    const now = new Date().toISOString();
+    stats.users[rid] = { id: rid, username: '', name: `User ${rid}`, first_seen: now, last_seen: now, downloads: 0, bonus: 0, referrals: 0, is_vip: false };
+  }
+  stats.users[uid].referred_by = rid;
+  stats.users[rid].bonus = (stats.users[rid].bonus || 0) + REF_BONUS;
+  stats.users[rid].referrals = (stats.users[rid].referrals || 0) + 1;
+  saveStats();
+  try {
+    await sendText(rid, `🎉 По твоей ссылке пришёл новый друг!\nТебе начислено +${REF_BONUS} бесплатных скачиваний (всего бонусов: +${stats.users[rid].bonus}).`);
+  } catch {}
 }
 
 function grantVip(userId, chargeId = 'manual', starsPaid = 0) {
@@ -310,10 +377,11 @@ async function sendVideoFile(chatId, filePath, meta = {}) {
   return tgCall('sendVideo', form, true);
 }
 
-async function sendPhotoFile(chatId, filePath, caption = '') {
+async function sendPhotoFile(chatId, filePath, caption = '', extra = {}) {
   const form = new FormData();
   form.append('chat_id', String(chatId));
   if (caption) form.append('caption', caption.slice(0, 1020));
+  if (extra.reply_markup) form.append('reply_markup', JSON.stringify(extra.reply_markup));
   const photoBlob = await fs.openAsBlob(filePath, { type: 'image/png' });
   form.append('photo', photoBlob, path.basename(filePath));
   return tgCall('sendPhoto', form, true);
@@ -573,11 +641,12 @@ async function handleDownload(chatId, userId, messageId, item, mode) {
     await editText(
       chatId,
       messageId,
-      `🔒 Бесплатный лимит (${FREE_LIMIT} скачиваний) исчерпан!\n\nЧтобы качать видео и MP3 без ограничений навсегда, откройте ♾️ Безлимит за ${VIP_PRICE_STARS} ⭐ (Telegram Stars).`,
+      `🔒 Бесплатный лимит (${FREE_LIMIT} скачиваний) исчерпан!\n\nОткрой ♾️ Безлимит за ${VIP_PRICE_STARS} ⭐ — или пригласи друга за +${REF_BONUS} бесплатных скачиваний!`,
       {
         reply_markup: {
           inline_keyboard: [
             [{ text: `⭐ Купить безлимит — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
+            [{ text: `🎁 Пригласить друга (+${REF_BONUS} бесплатно)`, callback_data: 'ref_menu' }],
           ],
         },
       }
@@ -768,7 +837,7 @@ async function handleUpdate(upd) {
     const chatId = upd.message.chat.id;
     const userId = upd.message.from?.id || chatId;
     const text = upd.message.text.trim();
-    trackUser(upd.message.from);
+    const isNewUser = trackUser(upd.message.from);
 
     if (text === '/myid') {
       await sendText(chatId, `🆔 Ваш Telegram ID: ${userId}`);
@@ -838,13 +907,29 @@ async function handleUpdate(upd) {
       return;
     }
 
+    if (text === '/ref' || text === '/invite') {
+      await sendRefCard(chatId, userId);
+      return;
+    }
+
+    if (text === '/bots') {
+      await sendText(chatId, '🤖 Другие наши полезные боты — попробуй бесплатно:', {
+        reply_markup: buildOtherBotsKeyboard(),
+      });
+      return;
+    }
+
     if (text === '/start' || text.startsWith('/start ') || text === '/help') {
+      const param = text.split(/\s+/)[1] || '';
+      if (param.startsWith('ref_')) {
+        await applyReferralIfNew(userId, param.slice(4), isNewUser);
+      }
       const left = getDownloadsLeft(userId);
       const statusLine = isAdmin(userId)
         ? '🛡 Статус: Владелец (♾️ бесплатно + доступ к YouTube)'
         : left === Infinity
           ? '👑 Статус: VIP (♾️ безлимит)'
-          : `🎁 Бесплатных скачиваний: ${left}/${FREE_LIMIT} (далее ♾️ безлимит — ${VIP_PRICE_STARS} ⭐)`;
+          : `🎁 Бесплатных скачиваний: ${left} (пригласи друга = +${REF_BONUS}, VIP = ${VIP_PRICE_STARS} ⭐)`;
 
       const welcome = [
         '⚡ Привет! Я быстро скачиваю видео (MP4 со звуком) и музыку (MP3) с популярных сайтов!',
@@ -862,10 +947,17 @@ async function handleUpdate(upd) {
         '👇 Просто скинь мне ссылку на видео или трек!',
       ].filter(Boolean).join('\n');
 
+      const kb = {
+        inline_keyboard: [
+          [{ text: `🎁 +${REF_BONUS} скачиваний за друга`, callback_data: 'ref_menu' }],
+          [{ text: '🤖 Другие наши боты', callback_data: 'other_bots' }],
+        ],
+      };
+
       if (fs.existsSync(AVATAR_PATH)) {
-        await sendPhotoFile(chatId, AVATAR_PATH, welcome);
+        await sendPhotoFile(chatId, AVATAR_PATH, welcome, { reply_markup: kb });
       } else {
-        await sendText(chatId, welcome);
+        await sendText(chatId, welcome, { reply_markup: kb });
       }
       return;
     }
@@ -907,11 +999,12 @@ async function handleUpdate(upd) {
     if (getDownloadsLeft(userId) <= 0) {
       await sendText(
         chatId,
-        `🔒 Вы уже использовали все ${FREE_LIMIT} бесплатных скачиваний!\n\nЧтобы качать без ограничений навсегда, купите ♾️ Безлимит за ${VIP_PRICE_STARS} ⭐ (Telegram Stars).`,
+        `🔒 Вы уже использовали все бесплатные скачивания!\n\nКупите ♾️ Безлимит за ${VIP_PRICE_STARS} ⭐ или пригласите друга и получите +${REF_BONUS} скачиваний бесплатно:`,
         {
           reply_markup: {
             inline_keyboard: [
               [{ text: `⭐ Купить безлимит — ${VIP_PRICE_STARS} ⭐`, callback_data: 'buy_vip' }],
+              [{ text: `🎁 Пригласить друга (+${REF_BONUS} бесплатно)`, callback_data: 'ref_menu' }],
             ],
           },
         }
@@ -966,6 +1059,18 @@ async function handleUpdate(upd) {
     try {
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
     } catch {}
+
+    if (data === 'ref_menu') {
+      await sendRefCard(cq.message.chat.id, cq.from.id);
+      return;
+    }
+
+    if (data === 'other_bots') {
+      await sendText(cq.message.chat.id, '🤖 Другие наши полезные боты — попробуй бесплатно:', {
+        reply_markup: buildOtherBotsKeyboard(),
+      });
+      return;
+    }
 
     if (data === 'buy_vip') {
       if (isVip(cq.from.id)) {
